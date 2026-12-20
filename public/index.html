@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Jarvis</title>
+    <style>
+      :root {
+        --ink: #0c1117;
+        --panel: #151c25;
+        --line: #263241;
+        --text: #dce6f0;
+        --dim: #8296aa;
+        --cyan: #5cc8d6;
+        --amber: #f2b155;
+        --violet: #9d8cff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: var(--ink);
+        color: var(--text);
+        font:
+          16px/1.5 system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 24px 16px;
+      }
+      main {
+        width: 100%;
+        max-width: 640px;
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+      }
+      .stage {
+        display: grid;
+        place-items: center;
+        padding: 28px 0 12px;
+      }
+      .orb {
+        width: 150px;
+        height: 150px;
+        border-radius: 50%;
+        border: 1px solid var(--cyan);
+        background: radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--c) 55%, transparent), transparent 70%);
+        --c: var(--cyan);
+        border-color: var(--c);
+        box-shadow:
+          0 0 0 10px color-mix(in srgb, var(--c) 8%, transparent),
+          0 0 0 22px color-mix(in srgb, var(--c) 4%, transparent);
+        transition:
+          border-color 0.3s,
+          box-shadow 0.3s;
+        cursor: pointer;
+        animation: breathe 4s ease-in-out infinite;
+      }
+      .orb[data-s="listening"] {
+        --c: var(--amber);
+        animation: pulse 1s ease-in-out infinite;
+      }
+      .orb[data-s="thinking"] {
+        --c: var(--violet);
+        animation: spin 1.2s linear infinite;
+        border-style: dashed;
+      }
+      .orb[data-s="speaking"] {
+        --c: var(--cyan);
+        animation: pulse 0.6s ease-in-out infinite;
+      }
+      @keyframes breathe {
+        50% {
+          transform: scale(1.03);
+        }
+      }
+      @keyframes pulse {
+        50% {
+          transform: scale(1.08);
+        }
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .orb {
+          animation: none !important;
+        }
+      }
+      .status {
+        text-align: center;
+        color: var(--dim);
+        height: 1.5em;
+        margin: 0 0 12px;
+      }
+      #log {
+        flex: 1;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 4px 2px;
+        min-height: 120px;
+      }
+      .msg {
+        max-width: 85%;
+        padding: 9px 13px;
+        border-radius: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+      }
+      .msg.you {
+        align-self: flex-end;
+        background: transparent;
+      }
+      .msg.sys {
+        align-self: center;
+        color: var(--dim);
+        font-size: 14px;
+        border: none;
+        background: none;
+      }
+      form {
+        display: flex;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      input[type="text"] {
+        flex: 1;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 11px 13px;
+        font: inherit;
+      }
+      button,
+      .wake {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 11px 16px;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: var(--cyan);
+      }
+      :focus-visible {
+        outline: 2px solid var(--cyan);
+        outline-offset: 2px;
+      }
+      .wake {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+        color: var(--dim);
+        font-size: 14px;
+        border: none;
+        background: none;
+        padding: 0;
+      }
+      .ctl {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 10px;
+      }
+      #stop {
+        border-color: #c0504d;
+        color: #f1a7a4;
+        padding: 6px 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="stage">
+        <div id="orb" class="orb" data-s="idle" role="button" tabindex="0" aria-label="Talk to Jarvis"></div>
+      </div>
+      <p id="status" class="status" aria-live="polite">Tap the orb and speak</p>
+      <div id="log"></div>
+      <form id="f">
+        <input id="t" type="text" placeholder="Or type a message" autocomplete="off" /><button>Send</button>
+      </form>
+      <label class="wake"><input id="wake" type="checkbox" /> Always listen for “Jarvis”</label>
+      <div class="ctl">
+        <label class="wake" style="margin: 0"
+          ><input id="ctl" type="checkbox" /> Let Jarvis control my mouse and keyboard</label
+        ><button id="stop" type="button">Stop</button>
+      </div>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const orb = $("orb"),
+        statusEl = $("status"),
+        log = $("log");
+      const setState = (s, text) => {
+        orb.dataset.s = s;
+        statusEl.textContent =
+          text ?? { idle: "Tap the orb and speak", listening: "Listening…", thinking: "Thinking…", speaking: "" }[s];
+      };
+      const add = (cls, text) => {
+        const d = document.createElement("div");
+        d.className = "msg " + cls;
+        d.textContent = text;
+        log.append(d);
+        log.scrollTop = log.scrollHeight;
+      };
+
+      /* ---------- Tools Jarvis can use (they run in your browser) ---------- */
+      const notes = () => JSON.parse(localStorage.getItem("jarvis-notes") || "[]");
+      const tools = [
+        {
+          name: "get_time",
+          description: "Get the current local date and time.",
+          input_schema: { type: "object", properties: {} },
+        },
+        {
+          name: "open_website",
+          description: "Open a website in a new browser tab.",
+          input_schema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+        },
+        {
+          name: "set_timer",
+          description: "Set a timer that speaks when done.",
+          input_schema: {
+            type: "object",
+            properties: { seconds: { type: "number" }, label: { type: "string" } },
+            required: ["seconds"],
+          },
+        },
+        {
+          name: "save_note",
+          description: "Save a note for the user.",
+          input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        },
+        {
+          name: "create_folder",
+          description: 'Create a folder inside the Jarvis workspace. Path is relative, like "school/math".',
+          input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+        {
+          name: "write_file",
+          description: "Create a new text file in the Jarvis workspace with the given content. Never overwrites.",
+          input_schema: {
+            type: "object",
+            properties: { path: { type: "string" }, content: { type: "string" } },
+            required: ["path"],
+          },
+        },
+        {
+          name: "list_files",
+          description: "List files and folders in the Jarvis workspace. Path is optional.",
+          input_schema: { type: "object", properties: { path: { type: "string" } } },
+        },
+        {
+          name: "open_app",
+          description:
+            "Open an app on the computer. Only blender, notepad, calculator, paint or files (the workspace folder) are allowed. Opening blender also starts the Blender connection, so blender tools can be used right after.",
+          input_schema: {
+            type: "object",
+            properties: { app: { type: "string", enum: ["blender", "notepad", "calculator", "paint", "files"] } },
+            required: ["app"],
+          },
+        },
+        {
+          name: "blender_add",
+          description:
+            "Add a 3D shape to the Blender scene. Blender units: x is right, y is forward, z is up. Default size 2.",
+          input_schema: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["cube", "sphere", "cylinder", "cone", "plane", "torus", "monkey"] },
+              name: { type: "string" },
+              x: { type: "number" },
+              y: { type: "number" },
+              z: { type: "number" },
+              size: { type: "number" },
+              color: {
+                type: "string",
+                description: "red, green, blue, yellow, orange, purple, pink, white, black, gray, brown or cyan",
+              },
+            },
+            required: ["type"],
+          },
+        },
+        {
+          name: "blender_modify",
+          description:
+            "Change an existing Blender object. Omit name to use the selected object. x,y,z set its position; scale is a uniform multiplier; rotate_x/y/z are degrees.",
+          input_schema: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              x: { type: "number" },
+              y: { type: "number" },
+              z: { type: "number" },
+              scale: { type: "number" },
+              rotate_x: { type: "number" },
+              rotate_y: { type: "number" },
+              rotate_z: { type: "number" },
+              color: { type: "string" },
+            },
+          },
+        },
+        {
+          name: "blender_delete",
+          description: "Delete one Blender object by name.",
+          input_schema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        },
+        {
+          name: "blender_list",
+          description: "List the objects in the Blender scene.",
+          input_schema: { type: "object", properties: {} },
+        },
+        {
+          name: "blender_clear",
+          description: "Delete every mesh object in the Blender scene (keeps camera and lights).",
+          input_schema: { type: "object", properties: {} },
+        },
+        {
+          name: "blender_render",
+          description: "Render the Blender scene to an image file in the home folder.",
+          input_schema: { type: "object", properties: {} },
+        },
+        {
+          name: "blender_visual_mode",
+          description:
+            "Turn visible mode on (a cursor shows what Jarvis is doing and changes are animated) or off (instant changes).",
+          input_schema: { type: "object", properties: { visible: { type: "boolean" } }, required: ["visible"] },
+        },
+        {
+          name: "screenshot",
+          description:
+            "Take a screenshot of the main screen so you can see it. Needs mouse control turned on by the user.",
+          input_schema: { type: "object", properties: {} },
+        },
+        {
+          name: "mouse_click",
+          description: "Move the real mouse to x,y (pixels in the latest screenshot) and click.",
+          input_schema: {
+            type: "object",
+            properties: {
+              x: { type: "number" },
+              y: { type: "number" },
+              button: { type: "string", enum: ["left", "right"] },
+              double: { type: "boolean" },
+            },
+            required: ["x", "y"],
+          },
+        },
+        {
+          name: "mouse_move",
+          description: "Move the real mouse to x,y (pixels in the latest screenshot) without clicking.",
+          input_schema: {
+            type: "object",
+            properties: { x: { type: "number" }, y: { type: "number" } },
+            required: ["x", "y"],
+          },
+        },
+        {
+          name: "scroll",
+          description: "Scroll the mouse wheel. Positive scrolls down, negative scrolls up. About 3 is a small scroll.",
+          input_schema: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
+        },
+        {
+          name: "type_text",
+          description: "Type text on the keyboard into whatever has focus (max 300 characters).",
+          input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        },
+        {
+          name: "press_key",
+          description: "Press one key or shortcut.",
+          input_schema: {
+            type: "object",
+            properties: {
+              key: {
+                type: "string",
+                enum: [
+                  "enter",
+                  "tab",
+                  "escape",
+                  "backspace",
+                  "delete",
+                  "up",
+                  "down",
+                  "left",
+                  "right",
+                  "home",
+                  "end",
+                  "pageup",
+                  "pagedown",
+                  "space",
+                  "f5",
+                  "ctrl+a",
+                  "ctrl+c",
+                  "ctrl+v",
+                  "ctrl+x",
+                  "ctrl+z",
+                  "ctrl+y",
+                  "ctrl+f",
+                  "ctrl+s",
+                  "ctrl+l",
+                  "ctrl+t",
+                ],
+              },
+            },
+            required: ["key"],
+          },
+        },
+        {
+          name: "list_notes",
+          description: "List the notes the user saved.",
+          input_schema: { type: "object", properties: {} },
+        },
+      ];
+      const local = (body) =>
+        fetch("/api/local", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+          .then((r) => r.json())
+          .then((d) => (d.error ? "Error: " + d.error : d.result));
+      const blender = (command, args = {}) =>
+        fetch("/api/blender", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ command, ...args }),
+        })
+          .then((r) => r.json())
+          .then((d) => (d.error ? "Error: " + d.error : d.result));
+      const mouse = (action, args = {}) =>
+        fetch("/api/mouse", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action, ...args }),
+        }).then((r) => r.json());
+      const mt = (action, args) =>
+        mouse(action, args).then((d) =>
+          d.error ? "Error: " + d.error : d.image ? { text: d.result, image: d.image } : d.result,
+        );
+      const run = {
+        screenshot: () => mt("screenshot"),
+        mouse_click: (a) => mt("click", a),
+        mouse_move: (a) => mt("move", a),
+        scroll: (a) => mt("scroll", a),
+        type_text: (a) => mt("type", a),
+        press_key: (a) => mt("key", { key: a.key }),
+        blender_add: (a) => blender("add", a),
+        blender_modify: (a) => blender("modify", a),
+        blender_delete: (a) => blender("delete", a),
+        blender_list: () => blender("list"),
+        blender_clear: () =>
+          confirm("Jarvis wants to delete every object in the Blender scene. Allow?")
+            ? blender("clear")
+            : "The user said no.",
+        blender_render: () => blender("render"),
+        blender_visual_mode: (a) => blender("mode", a),
+        create_folder: ({ path }) => local({ action: "create_folder", path }),
+        write_file: ({ path, content }) => local({ action: "write_file", path, content }),
+        list_files: ({ path }) => local({ action: "list_files", path }),
+        open_app: ({ app }) =>
+          app === "blender" || confirm(`Jarvis wants to open ${app}. Allow?`)
+            ? local({ action: "open_app", app })
+            : "The user said no.",
+        get_time: () => new Date().toString(),
+        open_website: ({ url }) => {
+          const u = /^https?:\/\//.test(url) ? url : "https://" + url;
+          const w = window.open(u, "_blank");
+          return w ? "Opened " + u : "Browser blocked the popup. Allow popups for this site.";
+        },
+        set_timer: ({ seconds, label }) => {
+          setTimeout(() => say(`Your ${label || "timer"} is done.`), seconds * 1000);
+          return `Timer set for ${seconds} seconds.`;
+        },
+        save_note: ({ text }) => {
+          localStorage.setItem("jarvis-notes", JSON.stringify([...notes(), text]));
+          return "Saved.";
+        },
+        list_notes: () => notes().join("\n") || "No notes yet.",
+      };
+
+      /* ---------- Brain: talk to the server, run tools, repeat ---------- */
+      let history = [],
+        stopFlag = false;
+      async function ask(text) {
+        stopFlag = false;
+        const safe = history.length;
+        history.push({ role: "user", content: text });
+        add("you", text);
+        setState("thinking");
+        try {
+          for (let i = 0; i < 20; i++) {
+            if (stopFlag) {
+              history.length = safe;
+              add("sys", "Stopped.");
+              return setState("idle");
+            }
+            const r = await fetch("/api/chat", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ messages: history, tools }),
+            });
+            const data = await r.json();
+            if (!r.ok) throw new Error(data.error?.message || data.error || r.status);
+            history.push({ role: "assistant", content: data.content });
+            const uses = data.content.filter((b) => b.type === "tool_use");
+            uses.forEach((u) => add("sys", "Working: " + u.name.replace(/_/g, " ") + "…"));
+            if (!uses.length) {
+              const reply = data.content
+                .filter((b) => b.type === "text")
+                .map((b) => b.text)
+                .join(" ");
+              add("jarvis", reply);
+              return say(reply);
+            }
+            const results = [];
+            for (const u of uses) {
+              // one at a time, in order, so you can watch each step
+              if (stopFlag) break;
+              let o;
+              try {
+                o = await run[u.name](u.input);
+              } catch (e) {
+                o = "Error: " + e.message;
+              }
+              const text = typeof o === "string" ? o : o.text;
+              results.push({
+                type: "tool_result",
+                tool_use_id: u.id,
+                content: text,
+                ...(o && o.image ? { image: o.image } : {}),
+              });
+            }
+            if (stopFlag) {
+              history.length = safe;
+              add("sys", "Stopped.");
+              return setState("idle");
+            }
+            history.forEach(
+              (m) =>
+                Array.isArray(m.content) &&
+                m.content.forEach((b) => {
+                  if (b.type === "tool_result") delete b.image;
+                }),
+            ); // keep only the newest screenshot
+            history.push({ role: "user", content: results });
+          }
+        } catch (e) {
+          history.length = safe;
+          add("sys", "Error: " + e.message);
+          setState("idle");
+        }
+      }
+
+      /* ---------- Voice out ---------- */
+      function say(text) {
+        return new Promise((done) => {
+          speechSynthesis.cancel();
+          pauseEars();
+          const u = new SpeechSynthesisUtterance(text);
+          u.onstart = () => setState("speaking");
+          u.onend = u.onerror = () => {
+            setState("idle");
+            resumeEars();
+            done();
+          };
+          speechSynthesis.speak(u);
+        });
+      }
+
+      /* ---------- Voice in (Chrome / Edge / Safari) ---------- */
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      let rec,
+        wakeMode = false,
+        ears = false;
+      if (!SR) add("sys", "Speech recognition needs Chrome, Edge or Safari. You can still type.");
+      function listen(continuous) {
+        if (!SR) return;
+        rec = new SR();
+        rec.lang = "en-US";
+        rec.continuous = continuous;
+        rec.interimResults = false;
+        rec.onstart = () => {
+          ears = true;
+          if (!continuous) setState("listening");
+        };
+        rec.onresult = (e) => {
+          const text = e.results[e.results.length - 1][0].transcript.trim();
+          if (!continuous) return ask(text);
+          const m = text.toLowerCase().match(/jarvis[,.!]?\s*(.*)/);
+          if (m && m[1]) ask(m[1]);
+        };
+        rec.onend = () => {
+          ears = false;
+          if (wakeMode && orb.dataset.s === "idle") listen(true);
+          else if (orb.dataset.s === "listening") setState("idle");
+        };
+        rec.onerror = () => {};
+        rec.start();
+      }
+      const pauseEars = () => {
+        if (rec && ears) {
+          rec.onend = null;
+          rec.abort();
+          ears = false;
+        }
+      };
+      const resumeEars = () => {
+        if (wakeMode) setTimeout(() => listen(true), 300);
+      };
+      orb.onclick = () => {
+        speechSynthesis.cancel();
+        pauseEars();
+        wakeMode = false;
+        $("wake").checked = false;
+        listen(false);
+      };
+      orb.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          orb.click();
+        }
+      };
+      $("wake").onchange = (e) => {
+        wakeMode = e.target.checked;
+        pauseEars();
+        if (wakeMode) {
+          listen(true);
+          setState("idle", "Say “Jarvis, …”");
+        } else setState("idle");
+      };
+      $("ctl").onchange = async (e) => {
+        const d = await mouse("enable", { on: e.target.checked });
+        if (d.error) {
+          e.target.checked = false;
+          add("sys", d.error);
+        } else
+          add(
+            "sys",
+            d.result + (e.target.checked ? " Move the mouse to the top-left corner or press Stop to cancel." : ""),
+          );
+      };
+      $("stop").onclick = async () => {
+        stopFlag = true;
+        speechSynthesis.cancel();
+        $("ctl").checked = false;
+        await mouse("stop");
+        add("sys", "Stopped. Mouse control is off.");
+        setState("idle");
+      };
+      $("f").onsubmit = (e) => {
+        e.preventDefault();
+        const v = $("t").value.trim();
+        if (v) {
+          $("t").value = "";
+          ask(v);
+        }
+      };
+    </script>
+  </body>
+</html>
