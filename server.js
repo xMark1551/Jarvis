@@ -1,18 +1,12 @@
-// Tiny proxy: keeps your API key on the server, serves the web page.
-// This version talks to Google Gemini. index.html is unchanged: the server
-// translates between the page's message format and Gemini's.
+// Local server: serves the web page, runs local actions and talks to the chosen AI model.
+// Providers and API keys are handled in providers.js.
 import http from "node:http";
 import { readFile, mkdir, writeFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { chat, current, publicSettings, saveSettings, listModels, pullModel } from "./providers.js";
 
 const PORT = process.env.PORT || 3000;
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const KEY = process.env.GEMINI_API_KEY;
-const PROVIDER = (process.env.PROVIDER || "gemini").toLowerCase(); // 'gemini' or 'ollama'
-const OLLAMA_URL = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "llama3.1";
-
 const SYSTEM = () => `You are Jarvis, a concise, dry-witted personal assistant speaking aloud to your user.
 Reply in one to three short spoken sentences. No markdown, lists or emoji.
 Use tools when they help. If the user has turned on mouse control you can see and control their screen: call screenshot first, then use mouse_click, scroll, type_text and press_key. Give x and y in pixels of the latest screenshot. Work step by step and take a new screenshot after important actions to check the result. Never type passwords, make purchases, send messages or delete things unless the user clearly asked. If unsure, stop and ask. Current date and time: ${new Date().toString()}.`;
@@ -21,61 +15,6 @@ const send = (res, code, body, type = "application/json") => {
   res.writeHead(code, { "Content-Type": type });
   res.end(typeof body === "string" ? body : JSON.stringify(body));
 };
-
-// page format -> Gemini format
-function toGeminiContents(messages) {
-  const nameById = {};
-  const contents = [];
-  for (const m of messages) {
-    const blocks = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
-    const parts = [],
-      imgs = [];
-    for (const b of blocks) {
-      if (b.type === "text") parts.push({ text: b.text });
-      else if (b.type === "tool_use") {
-        nameById[b.id] = b.name;
-        const p = { functionCall: { name: b.name, args: b.input || {} } };
-        if (b.sig) p.thoughtSignature = b.sig; // some Gemini models require this echoed back
-        parts.push(p);
-      } else if (b.type === "tool_result") {
-        parts.push({ functionResponse: { name: nameById[b.tool_use_id], response: { result: b.content } } });
-        if (b.image) imgs.push({ inlineData: { mimeType: b.image.mime, data: b.image.data } });
-      }
-    }
-    if (imgs.length) parts.push({ text: "Here is the latest screenshot." }, ...imgs);
-    contents.push({ role: m.role === "assistant" ? "model" : "user", parts });
-  }
-  return contents;
-}
-
-const toGeminiTools = (tools) => [
-  {
-    functionDeclarations: tools.map((t) => {
-      const d = { name: t.name, description: t.description };
-      if (Object.keys(t.input_schema?.properties || {}).length) d.parameters = t.input_schema;
-      return d;
-    }),
-  },
-];
-
-// Gemini response -> page format
-function toPageContent(data) {
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  const content = [];
-  let n = 0;
-  for (const p of parts) {
-    if (p.text) content.push({ type: "text", text: p.text });
-    if (p.functionCall)
-      content.push({
-        type: "tool_use",
-        id: "call_" + Date.now() + "_" + n++,
-        name: p.functionCall.name,
-        input: p.functionCall.args || {},
-        sig: p.thoughtSignature,
-      });
-  }
-  return content.length ? content : [{ type: "text", text: "Sorry, I have nothing to say to that." }];
-}
 
 // ---------- Local actions (everything is locked inside ./jarvis-workspace) ----------
 const WORKSPACE = path.resolve("jarvis-workspace");
@@ -103,83 +42,6 @@ const APPS = {
   },
   linux: { notepad: ["gedit", []], calculator: ["gnome-calculator", []], files: ["xdg-open", [WORKSPACE]] },
 };
-
-// ---------- Ollama (local model) ----------
-function toOllamaMessages(messages) {
-  const out = [{ role: "system", content: SYSTEM() }];
-  const nameById = {};
-  for (const m of messages) {
-    const blocks = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
-    const text = blocks
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join(" ");
-    if (m.role === "assistant") {
-      const calls = blocks.filter((b) => b.type === "tool_use");
-      calls.forEach((b) => {
-        nameById[b.id] = b.name;
-      });
-      const msg = { role: "assistant", content: text };
-      if (calls.length) msg.tool_calls = calls.map((b) => ({ function: { name: b.name, arguments: b.input || {} } }));
-      out.push(msg);
-    } else {
-      const imgs = [];
-      for (const b of blocks) {
-        if (b.type !== "tool_result") continue;
-        out.push({ role: "tool", tool_name: nameById[b.tool_use_id], content: String(b.content) });
-        if (b.image) imgs.push(b.image.data);
-      }
-      if (text) out.push({ role: "user", content: text });
-      if (imgs.length) out.push({ role: "user", content: "Here is the latest screenshot.", images: imgs });
-    }
-  }
-  return out;
-}
-
-async function chatOllama(messages, tools) {
-  let r;
-  try {
-    r = await fetch(`${OLLAMA_URL}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: OLLAMA_MODEL,
-        stream: false,
-        messages: toOllamaMessages(messages),
-        tools: tools.map((t) => ({
-          type: "function",
-          function: { name: t.name, description: t.description, parameters: t.input_schema },
-        })),
-      }),
-      signal: AbortSignal.timeout(180000),
-    });
-  } catch {
-    return [
-      502,
-      { error: `Can't reach Ollama at ${OLLAMA_URL}. Is it running? Then run: ollama pull ${OLLAMA_MODEL}` },
-    ];
-  }
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) return [r.status, { error: data.error || "Ollama error " + r.status }];
-  const msg = data.message || {};
-  const content = [];
-  if (msg.content && msg.content.trim()) content.push({ type: "text", text: msg.content.trim() });
-  (msg.tool_calls || []).forEach((c, i) => {
-    let input = c.function?.arguments || {};
-    if (typeof input === "string") {
-      try {
-        input = JSON.parse(input);
-      } catch {
-        input = {};
-      }
-    }
-    content.push({ type: "tool_use", id: "call_" + Date.now() + "_" + i, name: c.function.name, input });
-  });
-  return [
-    200,
-    { content: content.length ? content : [{ type: "text", text: "Sorry, I have nothing to say to that." }] },
-  ];
-}
 
 // ---------- Mouse & keyboard control (Windows, off until the user switches it on) ----------
 let mouseOn = false,
@@ -459,6 +321,8 @@ async function localAction({ action, path: rel, content, app }) {
 http
   .createServer(async (req, res) => {
     // Block other websites from sending commands to this local server.
+    const host = req.headers.host;
+    if (host !== `localhost:${PORT}` && host !== `127.0.0.1:${PORT}`) return send(res, 403, { error: "forbidden host" });
     const origin = req.headers.origin;
     if (origin && origin !== `http://localhost:${PORT}` && origin !== `http://127.0.0.1:${PORT}`)
       return send(res, 403, { error: "forbidden origin" });
@@ -499,36 +363,29 @@ http
         return send(res, 502, { error: "Can't reach Blender. Open Blender and run blender_jarvis_bridge.py first." });
       }
     }
-    if (req.method === "POST" && req.url === "/api/chat") {
-      if (PROVIDER === "gemini" && !KEY) return send(res, 500, { error: "GEMINI_API_KEY is not set in .env" });
+    const url = new URL(req.url, "http://localhost");
+    if (req.method === "GET" && url.pathname === "/api/settings") return send(res, 200, publicSettings());
+    if (req.method === "GET" && url.pathname === "/api/models") {
+      try {
+        return send(res, 200, { models: await listModels(url.searchParams.get("provider")) });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (req.method === "POST" && ["/api/settings", "/api/pull", "/api/chat"].includes(url.pathname)) {
       let raw = "";
       for await (const chunk of req) raw += chunk;
       try {
-        const { messages, tools } = JSON.parse(raw);
-        if (PROVIDER === "ollama") {
-          const [code, body] = await chatOllama(messages, tools);
-          return send(res, code, body);
-        }
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-goog-api-key": KEY },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SYSTEM() }] },
-            contents: toGeminiContents(messages),
-            tools: toGeminiTools(tools),
-          }),
-        });
-        const data = await r.json();
-        if (!r.ok) return send(res, r.status, { error: data.error?.message || "Gemini error " + r.status });
-        return send(res, 200, { content: toPageContent(data) });
+        const body = JSON.parse(raw);
+        if (url.pathname === "/api/settings") return send(res, 200, await saveSettings(body));
+        if (url.pathname === "/api/pull") return await pullModel(body.model, res);
+        return send(res, 200, { content: await chat(SYSTEM(), body.messages, body.tools) });
       } catch (e) {
-        return send(res, 500, { error: String(e) });
+        return send(res, e.status || 400, { error: e.message });
       }
     }
     send(res, 404, { error: "not found" });
   })
   .listen(PORT, "127.0.0.1", () =>
-    console.log(
-      `Jarvis running at http://localhost:${PORT} (${PROVIDER === "ollama" ? "Ollama: " + OLLAMA_MODEL : "Gemini: " + MODEL})`,
-    ),
+    console.log(`Jarvis running at http://localhost:${PORT} (${current().provider}: ${current().model})`),
   );
