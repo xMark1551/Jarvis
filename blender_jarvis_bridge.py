@@ -1,414 +1,412 @@
-"""Jarvis Bridge for Blender (visible mode).
-Run inside Blender, or let Jarvis start Blender with it. Jarvis listens on 127.0.0.1:9876
-(this computer only) and understands only the fixed commands below, so it can't run arbitrary code.
-In visible mode a cursor glides to what Jarvis is working on, with a label, and changes are animated."""
-bl_info = {"name": "Jarvis Bridge", "author": "Mark", "version": (2, 0), "blender": (3, 0, 0),
-           "category": "Interface", "description": "Lets the Jarvis web app control Blender, visibly"}
+// Local server: serves the web page, runs local actions and talks to the chosen AI model.
+// Providers and API keys are handled in providers.js.
+import http from "node:http";
+import { readFile, mkdir, writeFile, readdir, appendFile } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { chat, current, publicSettings, saveSettings, listModels, pullModel } from "./providers.js";
 
-import bpy, blf, gpu, json, os, queue, threading
-from bpy_extras import view3d_utils
-from gpu_extras.batch import batch_for_shader
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from mathutils import Vector
+const PORT = process.env.PORT || 3000;
+// Saved lessons and skill names, added to every request.
+const memory = () => {
+  try { return readFileSync("jarvis-workspace/memory.md", "utf8").slice(-4000); } catch { return ""; }
+};
+const skills = () => {
+  try { return readdirSync("jarvis-workspace/skills").join(", "); } catch { return ""; }
+};
 
-PORT = 9876
-DT = 0.02  # seconds per animation frame
-jobs = queue.Queue()
-state = {"visible": True}
-cur = {"on": False, "x": 0.0, "y": 0.0, "label": "", "click": 0.0, "rp": None}
+const SYSTEM = () => `You are Jarvis, a concise, dry-witted personal assistant speaking aloud to your user.
+Reply in one to three short spoken sentences. No markdown, lists or emoji.
+Use tools when they help. If the user has turned on mouse control you can see and control their screen: call screenshot first, then use mouse_click, scroll, type_text and press_key. Give x and y in pixels of the latest screenshot. Work step by step and take a new screenshot after important actions to check the result. Never type passwords, make purchases, send messages or delete things unless the user clearly asked. If unsure, stop and ask. Current date and time: ${new Date().toString()}.
+When the user corrects you or states a lasting preference, call remember with one short lesson.
+If a saved skill fits the task, read it with read_file from skills/ first. After the user says a result is good, offer to save the steps as a new skill file in skills/ with write_file.
+Lessons saved earlier:
+${memory() || "none"}
+Skills: ${skills() || "none"}`;
 
-COLORS = {
-    "red": (0.8, 0.05, 0.05), "green": (0.05, 0.6, 0.1), "blue": (0.05, 0.15, 0.8),
-    "yellow": (0.9, 0.8, 0.05), "orange": (0.9, 0.35, 0.02), "purple": (0.45, 0.1, 0.7),
-    "pink": (0.9, 0.3, 0.55), "white": (0.95, 0.95, 0.95), "black": (0.02, 0.02, 0.02),
-    "gray": (0.4, 0.4, 0.4), "grey": (0.4, 0.4, 0.4), "brown": (0.3, 0.15, 0.05), "cyan": (0.05, 0.7, 0.8),
+const send = (res, code, body, type = "application/json") => {
+  res.writeHead(code, { "Content-Type": type });
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+};
+
+// ---------- Local actions (everything is locked inside ./jarvis-workspace) ----------
+const WORKSPACE = path.resolve("jarvis-workspace");
+await mkdir(WORKSPACE, { recursive: true });
+
+function safe(rel = "") {
+  const p = path.resolve(WORKSPACE, rel);
+  if (p !== WORKSPACE && !p.startsWith(WORKSPACE + path.sep))
+    throw new Error("That path is outside the Jarvis workspace.");
+  return p;
 }
 
+// Fixed allowlist: Jarvis can only start these, never arbitrary commands.
+const APPS = {
+  win32: {
+    notepad: ["notepad.exe", []],
+    calculator: ["calc.exe", []],
+    paint: ["mspaint.exe", []],
+    files: ["explorer.exe", [WORKSPACE]],
+  },
+  darwin: {
+    notepad: ["open", ["-a", "TextEdit"]],
+    calculator: ["open", ["-a", "Calculator"]],
+    files: ["open", [WORKSPACE]],
+  },
+  linux: { notepad: ["gedit", []], calculator: ["gnome-calculator", []], files: ["xdg-open", [WORKSPACE]] },
+};
 
-# ---------------- helpers ----------------
-def num(a, key, default=None):
-    v = a.get(key)
-    return default if v is None else float(v)
+// ---------- Mouse & keyboard control (Windows, off until the user switches it on) ----------
+let mouseOn = false,
+  mouseChild = null,
+  shot = null;
 
+const PS_HEAD = String.raw`$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class W {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int d, int e);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+}
+"@
+[void][W]::SetProcessDPIAware()
+function Pos { $p = New-Object W+POINT; [void][W]::GetCursorPos([ref]$p); return $p }
+function Guard($ex, $ey) {
+  $p = Pos
+  if ($p.X -le 1 -and $p.Y -le 1) { Write-Output 'Stopped: the mouse is in the top-left corner.'; exit 9 }
+  if ($ex -ne $null -and ([Math]::Abs($p.X - $ex) -gt 60 -or [Math]::Abs($p.Y - $ey) -gt 60)) { Write-Output 'Stopped: you moved the mouse.'; exit 9 }
+}
+function Glide($tx, $ty) {
+  $p = Pos; $sx = $p.X; $sy = $p.Y
+  $d = [Math]::Sqrt(($tx-$sx)*($tx-$sx) + ($ty-$sy)*($ty-$sy))
+  $n = [Math]::Max(15, [Math]::Min(70, [int]($d / 12)))
+  $ex = $sx; $ey = $sy
+  for ($i = 1; $i -le $n; $i++) {
+    Guard $ex $ey
+    $t = $i / $n; $e = $t*$t*(3 - 2*$t)
+    $ex = [int]($sx + ($tx-$sx)*$e); $ey = [int]($sy + ($ty-$sy)*$e)
+    [void][W]::SetCursorPos($ex, $ey)
+    Start-Sleep -Milliseconds 14
+  }
+}
+function Click($btn) {
+  if ($btn -eq 'right') { [W]::mouse_event(8,0,0,0,0); [W]::mouse_event(16,0,0,0,0) }
+  else { [W]::mouse_event(2,0,0,0,0); [W]::mouse_event(4,0,0,0,0) }
+}
+`;
 
-def ease(t):
-    return t * t * (3 - 2 * t)
+const KEYS = {
+  enter: "{ENTER}",
+  tab: "{TAB}",
+  escape: "{ESC}",
+  backspace: "{BACKSPACE}",
+  delete: "{DELETE}",
+  up: "{UP}",
+  down: "{DOWN}",
+  left: "{LEFT}",
+  right: "{RIGHT}",
+  home: "{HOME}",
+  end: "{END}",
+  pageup: "{PGUP}",
+  pagedown: "{PGDN}",
+  space: " ",
+  f5: "{F5}",
+  "ctrl+a": "^a",
+  "ctrl+c": "^c",
+  "ctrl+v": "^v",
+  "ctrl+x": "^x",
+  "ctrl+z": "^z",
+  "ctrl+y": "^y",
+  "ctrl+f": "^f",
+  "ctrl+s": "^s",
+  "ctrl+l": "^l",
+  "ctrl+t": "^t",
+};
 
+function runPS(body, env = {}) {
+  return new Promise((resolve, reject) => {
+    const encoded = Buffer.from(PS_HEAD + body, "utf16le").toString("base64");
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+      env: { ...process.env, ...env },
+      windowsHide: true,
+    });
+    mouseChild = child;
+    let out = "",
+      err = "";
+    const timer = setTimeout(() => child.kill(), 30000);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (mouseChild === child) mouseChild = null;
+      if (code === 0) return resolve(out.trim());
+      if (code === 9) mouseOn = false; // user took over or hit the corner: switch control off
+      reject(
+        new Error(
+          out.trim() ||
+            (err.includes("CLIXML") || !err.trim() ? "The mouse helper failed or was stopped." : err.trim()),
+        ),
+      );
+    });
+  });
+}
 
-def find(name):
-    if not name:
-        obj = bpy.context.view_layer.objects.active
-        if obj is None:
-            raise ValueError("No object specified and nothing is selected.")
-        return obj
-    for o in bpy.data.objects:
-        if o.name.lower() == str(name).lower():
-            return o
-    for o in bpy.data.objects:
-        if str(name).lower() in o.name.lower():
-            return o
-    raise ValueError(f'No object named "{name}".')
+function toReal(x, y) {
+  if (!shot) throw new Error("Take a screenshot first.");
+  const px = Number(x),
+    py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) throw new Error("x and y must be numbers.");
+  const k = shot.w / shot.nw;
+  return [Math.min(Math.max(Math.round(px * k), 5), shot.w - 5), Math.min(Math.max(Math.round(py * k), 5), shot.h - 5)];
+}
 
+async function mouseAction(a) {
+  if (a.action === "enable") {
+    if (a.on && process.platform !== "win32") throw new Error("Mouse control is only built for Windows.");
+    mouseOn = !!a.on;
+    if (!mouseOn && mouseChild) mouseChild.kill();
+    return mouseOn ? "Mouse control is on." : "Mouse control is off.";
+  }
+  if (a.action === "stop") {
+    mouseOn = false;
+    if (mouseChild) mouseChild.kill();
+    return "Stopped.";
+  }
+  if (process.platform !== "win32") throw new Error("Mouse control is only built for Windows.");
+  if (!mouseOn) throw new Error("Mouse control is off. Tick 'Let Jarvis control my mouse' on the page first.");
 
-def object_mode():
-    try:
-        if bpy.context.object and bpy.context.object.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-    except Exception:
-        pass
+  if (a.action === "screenshot") {
+    const out = await runPS(String.raw`$w = [W]::GetSystemMetrics(0); $h = [W]::GetSystemMetrics(1)
+$bmp = New-Object System.Drawing.Bitmap $w, $h
+$g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+$s = [Math]::Min(1.0, 1280.0 / $w); $nw = [int]($w * $s); $nh = [int]($h * $s)
+$small = New-Object System.Drawing.Bitmap $bmp, $nw, $nh
+$ms = New-Object System.IO.MemoryStream
+$small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+Write-Output ("$w $h $nw $nh " + [Convert]::ToBase64String($ms.ToArray()))`);
+    const [w, h, nw, nh, data] = out.split(" ");
+    shot = { w: +w, h: +h, nw: +nw, nh: +nh };
+    return {
+      result: `Screenshot taken, ${nw} by ${nh} pixels. Give x and y in this image's pixels.`,
+      image: { mime: "image/jpeg", data },
+    };
+  }
+  if (a.action === "move" || a.action === "click") {
+    const [x, y] = toReal(a.x, a.y);
+    const btn = a.button === "right" ? "right" : "left";
+    let body = `Glide ${x} ${y}\n`;
+    if (a.action === "click") {
+      body += `Start-Sleep -Milliseconds 250\nClick '${btn}'\n`;
+      if (a.double) body += `Start-Sleep -Milliseconds 90\nClick '${btn}'\n`;
+    }
+    await runPS(body + "Write-Output 'ok'");
+    return a.action === "move"
+      ? "Moved the mouse."
+      : `${a.double ? "Double-clicked" : btn === "right" ? "Right-clicked" : "Clicked"} at the spot.`;
+  }
+  if (a.action === "scroll") {
+    const delta = Math.max(-1200, Math.min(1200, Math.round(-120 * Number(a.amount || 0))));
+    await runPS(`Guard $null $null\n[W]::mouse_event(2048, 0, 0, ${delta}, 0)\nWrite-Output 'ok'`);
+    return "Scrolled.";
+  }
+  if (a.action === "type") {
+    const text = String(a.text ?? "").slice(0, 300);
+    await runPS(
+      String.raw`$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:JT))
+foreach ($c in $t.ToCharArray()) {
+  Guard $null $null
+  $s = [string]$c
+  if ($s -eq [string][char]13) { continue }
+  if ($s -eq [string][char]10) { $s = '{ENTER}' } elseif ('+^%~(){}[]'.Contains($s)) { $s = '{' + $s + '}' }
+  [System.Windows.Forms.SendKeys]::SendWait($s)
+  Start-Sleep -Milliseconds 30
+}
+Write-Output 'ok'`,
+      { JT: Buffer.from(text, "utf8").toString("base64") },
+    );
+    return "Typed the text.";
+  }
+  if (a.action === "key") {
+    const k = KEYS[String(a.key).toLowerCase()];
+    if (!k) throw new Error("Allowed keys: " + Object.keys(KEYS).join(", "));
+    await runPS(`Guard $null $null\n[System.Windows.Forms.SendKeys]::SendWait('${k}')\nWrite-Output 'ok'`);
+    return `Pressed ${a.key}.`;
+  }
+  throw new Error("Unknown mouse action.");
+}
 
+// ---------- Blender launcher ----------
+async function bridgeUp() {
+  try {
+    const r = await fetch("http://127.0.0.1:9876", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"command":"list"}',
+      signal: AbortSignal.timeout(1500),
+    });
+    return r.status < 500;
+  } catch {
+    return false;
+  }
+}
 
-def select(obj):
-    try:
-        for o in bpy.context.view_layer.objects:
-            o.select_set(False)
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-    except Exception:
-        pass
+async function findBlender() {
+  if (process.env.BLENDER_PATH) return process.env.BLENDER_PATH;
+  if (process.platform === "win32") {
+    const base = "C:\\Program Files\\Blender Foundation";
+    try {
+      const dirs = (await readdir(base))
+        .filter((d) => d.startsWith("Blender"))
+        .sort()
+        .reverse(); // newest version first
+      if (dirs.length) return path.join(base, dirs[0], "blender.exe");
+    } catch {}
+    return null;
+  }
+  if (process.platform === "darwin") return "/Applications/Blender.app/Contents/MacOS/Blender";
+  return "blender";
+}
 
+async function openBlender() {
+  if (await bridgeUp()) return "Blender is already open and ready.";
+  const exe = await findBlender();
+  if (!exe) throw new Error("I could not find Blender. Set BLENDER_PATH in .env to your blender.exe.");
+  const bridge = path.resolve("blender_jarvis_bridge.py");
+  const child = spawn(exe, ["--python", bridge], { detached: true, stdio: "ignore" });
+  let failed = false;
+  child.on("error", () => {
+    failed = true;
+  });
+  child.unref();
+  for (let i = 0; i < 45; i++) {
+    // wait up to ~45 seconds for Blender to start
+    await new Promise((r) => setTimeout(r, 1000));
+    if (failed) throw new Error("Blender would not start. Check BLENDER_PATH in .env.");
+    if (await bridgeUp()) return "Blender is open and ready.";
+  }
+  return "Blender is still starting. Give it a few more seconds.";
+}
 
-def paint(obj, color):
-    rgb = COLORS.get(str(color).lower())
-    if rgb is None:
-        raise ValueError("Unknown color. Try: " + ", ".join(COLORS))
-    rgba = (*rgb, 1.0)
-    mat = bpy.data.materials.new(name=f"Jarvis_{color}")
-    mat.diffuse_color = rgba
-    try:
-        mat.use_nodes = True
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
-        if bsdf:
-            bsdf.inputs["Base Color"].default_value = rgba
-    except Exception:
-        pass
-    obj.data.materials.clear()
-    obj.data.materials.append(mat)
+async function localAction({ action, path: rel, content, app }) {
+  if (action === "create_folder") {
+    await mkdir(safe(rel), { recursive: true });
+    return `Folder created: ${rel}`;
+  }
+  if (action === "write_file") {
+    if (String(content ?? "").length > 100_000) throw new Error("File too large.");
+    const p = safe(rel);
+    await mkdir(path.dirname(p), { recursive: true });
+    try {
+      await writeFile(p, String(content ?? ""), { flag: "wx" });
+    } catch (e) {
+      // wx = never overwrite
+      if (e.code === "EEXIST") throw new Error("A file with that name already exists.");
+      throw e;
+    }
+    return `File created: ${rel}`;
+  }
+  if (action === "read_file") return (await readFile(safe(rel), "utf8")).slice(0, 20000);
+  if (action === "remember") {
+    const lesson = String(content ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+    if (!lesson) throw new Error("Nothing to remember.");
+    await appendFile(safe("memory.md"), `- ${lesson}\n`);
+    return "Remembered.";
+  }
+  if (action === "list_files") {
+    const items = await readdir(safe(rel || ""), { withFileTypes: true });
+    return items.map((i) => (i.isDirectory() ? "[folder] " : "") + i.name).join("\n") || "Empty.";
+  }
+  if (action === "open_app") {
+    if (app === "blender") return await openBlender();
+    const entry = (APPS[process.platform] || {})[app];
+    if (!entry) throw new Error(`I can't open "${app}" on this computer.`);
+    const child = spawn(entry[0], entry[1], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    return `Opened ${app}.`;
+  }
+  throw new Error("Unknown action.");
+}
 
-
-# ---------------- the visible cursor ----------------
-def view3d():
-    for w in bpy.context.window_manager.windows:
-        for area in w.screen.areas:
-            if area.type == 'VIEW_3D':
-                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                if region:
-                    return area, region, area.spaces.active.region_3d
-    return None
-
-
-def redraw():
-    for w in bpy.context.window_manager.windows:
-        for area in w.screen.areas:
-            if area.type == 'VIEW_3D':
-                area.tag_redraw()
-
-
-def screen_pos(world):
-    v = view3d()
-    if v is None:
-        return None
-    _, region, rv3d = v
-    return view3d_utils.location_3d_to_region_2d(region, rv3d, Vector(world))
-
-
-def glide(world, label, frames=28):
-    """Move the cursor to a spot in the 3D world."""
-    if not state["visible"]:
-        return
-    v = view3d()
-    target = screen_pos(world) if v else None
-    if target is None:
-        return
-    region = v[1]
-    cur["rp"], cur["label"] = region.as_pointer(), label
-    if not cur["on"]:
-        cur["x"], cur["y"], cur["on"] = region.width * 0.85, region.height * 0.15, True
-    sx, sy = cur["x"], cur["y"]
-    for i in range(1, frames + 1):
-        t = ease(i / frames)
-        cur["x"], cur["y"] = sx + (target.x - sx) * t, sy + (target.y - sy) * t
-        redraw()
-        yield DT
-
-
-def follow(obj):
-    if cur["on"]:
-        p = screen_pos(obj.location)
-        if p is not None:
-            cur["x"], cur["y"] = p.x, p.y
-
-
-def click():
-    if not (state["visible"] and cur["on"]):
-        return
-    for i in range(14):
-        cur["click"] = 1 - i / 14
-        redraw()
-        yield DT
-    cur["click"] = 0.0
-    redraw()
-
-
-def finish(msg):
-    if cur["on"]:
-        cur["label"] = msg
-        redraw()
-        yield 0.9
-        if jobs.empty():  # keep the cursor if more work is queued
-            cur["on"] = False
-            redraw()
-
-
-_shader = None
-
-
-def draw_cursor():
-    global _shader
-    if not cur["on"]:
-        return
-    region = bpy.context.region
-    if region is None or region.as_pointer() != cur["rp"]:
-        return
-    if _shader is None:
-        for n in ("UNIFORM_COLOR", "2D_UNIFORM_COLOR"):
-            try:
-                _shader = gpu.shader.from_builtin(n)
-                break
-            except Exception:
-                pass
-    x, y = cur["x"], cur["y"]
-
-    def shape(points, color, kind="TRIS"):
-        batch = batch_for_shader(_shader, kind, {"pos": points})
-        _shader.bind()
-        _shader.uniform_float("color", color)
-        batch.draw(_shader)
-
-    gpu.state.blend_set('ALPHA')
-    arrow = lambda ox, oy: [(x + ox, y + oy), (x + ox, y + oy - 20), (x + ox + 6, y + oy - 15),
-                            (x + ox, y + oy), (x + ox + 6, y + oy - 15), (x + ox + 14, y + oy - 14)]
-    shape(arrow(1, -1), (0, 0, 0, 0.6))
-    shape(arrow(0, 0), (0.36, 0.78, 0.84, 1.0))
-    if cur["click"] > 0:
-        import math
-        r = 10 + (1 - cur["click"]) * 26
-        ring = [(x + r * math.cos(k / 32 * 6.2832), y + r * math.sin(k / 32 * 6.2832)) for k in range(33)]
-        try: gpu.state.line_width_set(2.0)
-        except Exception: pass
-        shape(ring, (0.36, 0.78, 0.84, cur["click"]), "LINE_STRIP")
-    text = cur["label"]
-    if text:
-        try: blf.size(0, 14.0)
-        except TypeError: blf.size(0, 14, 72)
-        w, h = blf.dimensions(0, text)
-        bx, by, p = x + 16, y - 36, 7
-        shape([(bx, by), (bx + w + 2 * p, by), (bx + w + 2 * p, by + h + 2 * p),
-               (bx, by), (bx + w + 2 * p, by + h + 2 * p), (bx, by + h + 2 * p)], (0.05, 0.07, 0.1, 0.85))
-        blf.color(0, 0.86, 0.9, 0.94, 1.0)
-        blf.position(0, bx + p, by + p + 1, 0)
-        blf.draw(0, text)
-    gpu.state.blend_set('NONE')
-
-
-# ---------------- commands (generators: each yield is one animation step) ----------------
-def cmd_add(a):
-    t = str(a.get("type", "cube")).lower()
-    size = num(a, "size", 2.0)
-    loc = (num(a, "x", 0.0), num(a, "y", 0.0), num(a, "z", 0.0))
-    if t not in ("cube", "sphere", "cylinder", "cone", "plane", "torus", "monkey"):
-        raise ValueError("Shape must be cube, sphere, cylinder, cone, plane, torus or monkey.")
-    yield from glide(loc, f"Adding {t}")
-    yield from click()
-    object_mode()
-    if t == "cube": bpy.ops.mesh.primitive_cube_add(size=size, location=loc)
-    elif t == "sphere": bpy.ops.mesh.primitive_uv_sphere_add(radius=size / 2, location=loc)
-    elif t == "cylinder": bpy.ops.mesh.primitive_cylinder_add(radius=size / 2, depth=size, location=loc)
-    elif t == "cone": bpy.ops.mesh.primitive_cone_add(radius1=size / 2, depth=size, location=loc)
-    elif t == "plane": bpy.ops.mesh.primitive_plane_add(size=size, location=loc)
-    elif t == "torus": bpy.ops.mesh.primitive_torus_add(major_radius=size / 2, minor_radius=size / 8, location=loc)
-    else: bpy.ops.mesh.primitive_monkey_add(size=size, location=loc)
-    obj = bpy.context.active_object
-    if a.get("name"): obj.name = str(a["name"])
-    if a.get("color"): paint(obj, a["color"])
-    if state["visible"]:  # grow in
-        final = tuple(obj.scale)
-        obj.scale = (0.001, 0.001, 0.001)
-        for i in range(1, 19):
-            k = max(ease(i / 18), 0.001)
-            obj.scale = tuple(s * k for s in final)
-            redraw()
-            yield DT
-    yield from finish(f"Added {obj.name}")
-    return f"Added {obj.name}."
-
-
-def cmd_modify(a):
-    obj = find(a.get("name"))
-    s_loc, s_scale, s_rot = list(obj.location), list(obj.scale), list(obj.rotation_euler)
-    e_loc, e_scale, e_rot, done = list(s_loc), list(s_scale), list(s_rot), []
-    for i, k in enumerate(("x", "y", "z")):
-        if a.get(k) is not None: e_loc[i] = float(a[k]); done.append("moved")
-    if a.get("scale") is not None:
-        e_scale = [float(a["scale"])] * 3; done.append("scaled")
-    for i, k in enumerate(("rotate_x", "rotate_y", "rotate_z")):
-        if a.get(k) is not None: e_rot[i] = float(a[k]) * 3.14159265 / 180; done.append("rotated")
-    yield from glide(s_loc, f"Selecting {obj.name}")
-    yield from click()
-    select(obj)
-    n = 30 if state["visible"] else 1
-    if done:
-        cur["label"] = f"{obj.name}: " + ", ".join(dict.fromkeys(done))
-    for i in range(1, n + 1):
-        k = ease(i / n)
-        obj.location = [s + (e - s) * k for s, e in zip(s_loc, e_loc)]
-        obj.scale = [s + (e - s) * k for s, e in zip(s_scale, e_scale)]
-        obj.rotation_euler = [s + (e - s) * k for s, e in zip(s_rot, e_rot)]
-        if state["visible"]:
-            follow(obj); redraw(); yield DT
-    if a.get("color"):
-        cur["label"] = f"Painting {obj.name} {a['color']}"
-        yield from click()
-        paint(obj, a["color"]); done.append("recolored")
-        redraw()
-    yield from finish(f"{obj.name}: done")
-    return f"{obj.name}: " + (", ".join(dict.fromkeys(done)) or "nothing to change") + "."
-
-
-def shrink_and_remove(objs, frames):
-    starts = [(o, list(o.scale)) for o in objs]
-    if state["visible"]:
-        for i in range(1, frames + 1):
-            k = 1 - ease(i / frames) * 0.999
-            for o, s in starts:
-                o.scale = [v * k for v in s]
-            redraw()
-            yield DT
-    for o, _ in starts:
-        bpy.data.objects.remove(o, do_unlink=True)
-    redraw()
-
-
-def cmd_delete(a):
-    obj = find(a.get("name")); n = obj.name
-    yield from glide(obj.location, f"Deleting {n}")
-    yield from click()
-    select(obj)
-    yield from shrink_and_remove([obj], 14)
-    yield from finish(f"Deleted {n}")
-    return f"Deleted {n}."
-
-
-def cmd_list(a):
-    return "\n".join(f"{o.name} ({o.type.lower()}) at {tuple(round(v, 2) for v in o.location)}" for o in bpy.data.objects) or "The scene is empty."
-    yield  # makes this a generator
-
-
-def cmd_clear(a):
-    meshes = [o for o in bpy.data.objects if o.type == "MESH"]
-    if meshes:
-        yield from glide(meshes[0].location, "Clearing the scene")
-        yield from click()
-        yield from shrink_and_remove(meshes, 16)
-    yield from finish("Scene cleared")
-    return f"Removed {len(meshes)} objects. Camera and lights kept."
-
-
-def cmd_render(a):
-    scene = bpy.context.scene
-    if scene.camera is None: raise ValueError("There is no camera in the scene.")
-    path = os.path.join(os.path.expanduser("~"), "jarvis_render.png")
-    scene.render.filepath = path
-    yield 0.05
-    bpy.ops.render.render(write_still=True)
-    return f"Rendered to {path}"
-
-
-def cmd_mode(a):
-    state["visible"] = bool(a.get("visible", True))
-    return "Visible mode on: you can watch Jarvis work." if state["visible"] else "Visible mode off: changes happen instantly."
-    yield
-
-
-HANDLERS = {"add": cmd_add, "modify": cmd_modify, "delete": cmd_delete, "list": cmd_list,
-            "clear": cmd_clear, "render": cmd_render, "mode": cmd_mode}
-
-current = None
-
-
-def process():  # runs on Blender's main thread; runs one animation step per call
-    global current
-    if current is None:
-        try: cmd, args, box = jobs.get_nowait()
-        except queue.Empty: return 0.1
-        current = (HANDLERS[cmd](args), box)
-    gen, box = current
-    try:
-        wait = next(gen)
-        return wait or DT
-    except StopIteration as e:
-        box["result"] = e.value
-    except Exception as e:
-        box["error"] = str(e)
-        cur["on"] = False
-    box["done"].set()
-    current = None
-    return DT
-
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args): pass
-
-    def reply(self, code, body):
-        data = json.dumps(body).encode()
-        self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-
-    def do_POST(self):
-        if self.headers.get("Origin"):  # browsers add Origin; block web pages talking to us directly
-            return self.reply(403, {"error": "forbidden"})
-        try:
-            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            cmd = data.pop("command", None)
-        except Exception:
-            return self.reply(400, {"error": "bad request"})
-        if cmd not in HANDLERS: return self.reply(400, {"error": f"unknown command {cmd}"})
-        box = {"done": threading.Event()}
-        jobs.put((cmd, data, box))
-        if not box["done"].wait(300): return self.reply(504, {"error": "Blender took too long."})
-        if "error" in box: return self.reply(400, {"error": box["error"]})
-        self.reply(200, {"result": box["result"]})
-
-
-def register():
-    ns = bpy.app.driver_namespace
-    old = ns.get("jarvis_server")
-    if old: old.shutdown(); old.server_close()
-    old_timer = ns.get("jarvis_timer")
-    if old_timer and bpy.app.timers.is_registered(old_timer): bpy.app.timers.unregister(old_timer)
-    old_draw = ns.get("jarvis_draw")
-    if old_draw:
-        try: bpy.types.SpaceView3D.draw_handler_remove(old_draw, 'WINDOW')
-        except Exception: pass
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    bpy.app.timers.register(process, persistent=True)
-    ns["jarvis_draw"] = bpy.types.SpaceView3D.draw_handler_add(draw_cursor, (), 'WINDOW', 'POST_PIXEL')
-    ns["jarvis_server"], ns["jarvis_timer"] = srv, process
-    print(f"Jarvis bridge listening on 127.0.0.1:{PORT}")
-
-
-def unregister():
-    ns = bpy.app.driver_namespace
-    srv = ns.pop("jarvis_server", None)
-    if srv: srv.shutdown(); srv.server_close()
-    t = ns.pop("jarvis_timer", None)
-    if t and bpy.app.timers.is_registered(t): bpy.app.timers.unregister(t)
-    d = ns.pop("jarvis_draw", None)
-    if d:
-        try: bpy.types.SpaceView3D.draw_handler_remove(d, 'WINDOW')
-        except Exception: pass
-
-
-if __name__ == "__main__":
-    register()
+http
+  .createServer(async (req, res) => {
+    // Block other websites from sending commands to this local server.
+    const host = req.headers.host;
+    if (host !== `localhost:${PORT}` && host !== `127.0.0.1:${PORT}`) return send(res, 403, { error: "forbidden host" });
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://localhost:${PORT}` && origin !== `http://127.0.0.1:${PORT}`)
+      return send(res, 403, { error: "forbidden origin" });
+    if (req.method === "GET" && (req.url === "/" || req.url === "/index.html")) {
+      return send(res, 200, await readFile("public/index.html", "utf8"), "text/html; charset=utf-8");
+    }
+    if (req.method === "POST" && req.url === "/api/local") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        return send(res, 200, { result: await localAction(JSON.parse(raw)) });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (req.method === "POST" && req.url === "/api/mouse") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        const out = await mouseAction(JSON.parse(raw));
+        return send(res, 200, typeof out === "string" ? { result: out } : out);
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (req.method === "POST" && req.url === "/api/blender") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        const r = await fetch("http://127.0.0.1:9876", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: raw,
+          signal: AbortSignal.timeout(130000),
+        });
+        return send(res, r.status, await r.text());
+      } catch {
+        return send(res, 502, { error: "Can't reach Blender. Open Blender and run blender_jarvis_bridge.py first." });
+      }
+    }
+    const url = new URL(req.url, "http://localhost");
+    if (req.method === "GET" && url.pathname === "/api/settings") return send(res, 200, publicSettings());
+    if (req.method === "GET" && url.pathname === "/api/models") {
+      try {
+        return send(res, 200, { models: await listModels(url.searchParams.get("provider")) });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (req.method === "POST" && ["/api/settings", "/api/pull", "/api/chat"].includes(url.pathname)) {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        const body = JSON.parse(raw);
+        if (url.pathname === "/api/settings") return send(res, 200, await saveSettings(body));
+        if (url.pathname === "/api/pull") return await pullModel(body.model, res);
+        return send(res, 200, { content: await chat(SYSTEM(), body.messages, body.tools) });
+      } catch (e) {
+        return send(res, e.status || 400, { error: e.message });
+      }
+    }
+    send(res, 404, { error: "not found" });
+  })
+  .listen(PORT, "127.0.0.1", () =>
+    console.log(`Jarvis running at http://localhost:${PORT} (${current().provider}: ${current().model})`),
+  );

@@ -2,5 +2,5 @@
   "name": "jarvis-web",
   "version": "1.0.0",
   "type": "module",
-  "scripts": { "start": "node --env-file-if-exists=.env server.js" }
+  "scripts": { "start": "node --env-file-if-exists=.env server.js", "app": "node --env-file-if-exists=.env launch.js" }
 }

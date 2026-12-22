@@ -1,0 +1,272 @@
+/* ---------- Tools Jarvis can use (they run in your browser) ---------- */
+export const notes = () => JSON.parse(localStorage.getItem("jarvis-notes") || "[]");
+export const tools = [
+  {
+    name: "get_time",
+    description: "Get the current local date and time.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "open_website",
+    description: "Open a website in a new browser tab.",
+    input_schema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+  },
+  {
+    name: "set_timer",
+    description: "Set a timer that speaks when done.",
+    input_schema: {
+      type: "object",
+      properties: { seconds: { type: "number" }, label: { type: "string" } },
+      required: ["seconds"],
+    },
+  },
+  {
+    name: "save_note",
+    description: "Save a note for the user.",
+    input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  },
+  {
+    name: "create_folder",
+    description: 'Create a folder inside the Jarvis workspace. Path is relative, like "school/math".',
+    input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
+  {
+    name: "write_file",
+    description: "Create a new text file in the Jarvis workspace with the given content. Never overwrites.",
+    input_schema: {
+      type: "object",
+      properties: { path: { type: "string" }, content: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "read_file",
+    description: "Read a text file in the Jarvis workspace.",
+    input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
+  {
+    name: "remember",
+    description: "Save a short lesson or user preference for future sessions.",
+    input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  },
+  {
+    name: "list_files",
+    description: "List files and folders in the Jarvis workspace. Path is optional.",
+    input_schema: { type: "object", properties: { path: { type: "string" } } },
+  },
+  {
+    name: "open_app",
+    description:
+      "Open an installed app by its name, such as spotify, chrome or blender.",
+    input_schema: {
+      type: "object",
+      properties: { app: { type: "string" } },
+      required: ["app"],
+    },
+  },
+  {
+    name: "blender_add",
+    description:
+      "Add a 3D shape to the Blender scene. Blender units: x is right, y is forward, z is up. Default size 2.",
+    input_schema: {
+      type: "object",
+      properties: {
+        type: { type: "string", enum: ["cube", "sphere", "cylinder", "cone", "plane", "torus", "monkey"] },
+        name: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        z: { type: "number" },
+        size: { type: "number" },
+        color: {
+          type: "string",
+          description: "red, green, blue, yellow, orange, purple, pink, white, black, gray, brown or cyan",
+        },
+      },
+      required: ["type"],
+    },
+  },
+  {
+    name: "blender_mesh",
+    description:
+      "Build any custom shape from vertices [x,y,z] relative to its position (z is up) and faces (lists of vertex numbers starting at 0, counter-clockwise seen from outside). Use when blender_add has no suitable shape.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        vertices: { type: "array", items: { type: "array", items: { type: "number" } } },
+        faces: { type: "array", items: { type: "array", items: { type: "integer" } } },
+        x: { type: "number" },
+        y: { type: "number" },
+        z: { type: "number" },
+        color: { type: "string" },
+      },
+      required: ["vertices", "faces"],
+    },
+  },
+  {
+    name: "blender_run_code",
+    description:
+      "Run Python (bpy) code in Blender for things the other blender tools can't do: bevel, smooth shading, modifiers, materials, lights, camera. The user must approve every run and sees the code. Keep it short, print what you did, and read the matching skills/blender-*.md file first.",
+    input_schema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "Python code. bpy is already imported." },
+        purpose: { type: "string", description: "One plain sentence for the user: what this code does." },
+      },
+      required: ["code", "purpose"],
+    },
+  },
+  {
+    name: "blender_modify",
+    description:
+      "Change an existing Blender object. Omit name to use the selected object. x,y,z set its position; scale is a uniform multiplier; rotate_x/y/z are degrees.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        z: { type: "number" },
+        scale: { type: "number" },
+        rotate_x: { type: "number" },
+        rotate_y: { type: "number" },
+        rotate_z: { type: "number" },
+        color: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "blender_delete",
+    description: "Delete one Blender object by name.",
+    input_schema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+  },
+  {
+    name: "blender_list",
+    description: "List the objects in the Blender scene.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "blender_clear",
+    description: "Delete every mesh object in the Blender scene (keeps camera and lights).",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "blender_render",
+    description: "Render the Blender scene to an image file in the home folder.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "blender_visual_mode",
+    description:
+      "Turn visible mode on (a cursor shows what Jarvis is doing and changes are animated) or off (instant changes).",
+    input_schema: { type: "object", properties: { visible: { type: "boolean" } }, required: ["visible"] },
+  },
+  {
+    name: "screenshot",
+    description:
+      "Take a screenshot of the main screen so you can see it. Needs mouse control turned on by the user.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "list_windows",
+    description: "List the names of open windows. Needs mouse control turned on.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "focus_window",
+    description: "Bring a window to the front (restores it if minimized). Give part of its title, e.g. 'spotify'.",
+    input_schema: { type: "object", properties: { window: { type: "string" } }, required: ["window"] },
+  },
+  {
+    name: "list_buttons",
+    description: "List the buttons, menus, tabs, links and text fields of a window by name. Leave window empty for the front window.",
+    input_schema: { type: "object", properties: { window: { type: "string" } } },
+  },
+  {
+    name: "click_button",
+    description: "Click a button, menu, tab, link or text field by its name. More reliable than mouse_click.",
+    input_schema: {
+      type: "object",
+      properties: { name: { type: "string" }, window: { type: "string" }, double: { type: "boolean" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "mouse_click",
+    description: "Move the real mouse to x,y (pixels in the latest screenshot) and click.",
+    input_schema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right"] },
+        double: { type: "boolean" },
+      },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "mouse_move",
+    description: "Move the real mouse to x,y (pixels in the latest screenshot) without clicking.",
+    input_schema: {
+      type: "object",
+      properties: { x: { type: "number" }, y: { type: "number" } },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "scroll",
+    description: "Scroll the mouse wheel. Positive scrolls down, negative scrolls up. About 3 is a small scroll.",
+    input_schema: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
+  },
+  {
+    name: "type_text",
+    description: "Type text on the keyboard into whatever has focus (max 300 characters).",
+    input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  },
+  {
+    name: "press_key",
+    description: "Press one key or shortcut.",
+    input_schema: {
+      type: "object",
+      properties: {
+        key: {
+          type: "string",
+          enum: [
+            "enter",
+            "tab",
+            "escape",
+            "backspace",
+            "delete",
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "space",
+            "f5",
+            "ctrl+a",
+            "ctrl+c",
+            "ctrl+v",
+            "ctrl+x",
+            "ctrl+z",
+            "ctrl+y",
+            "ctrl+f",
+            "ctrl+s",
+            "ctrl+l",
+            "ctrl+t",
+          ],
+        },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "list_notes",
+    description: "List the notes the user saved.",
+    input_schema: { type: "object", properties: {} },
+  },
+];
