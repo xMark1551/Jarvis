@@ -3,6 +3,10 @@ import { blender, local, mt } from "./api.js";
 import { say } from "./voice.js";
 import { approve } from "./dom.js";
 
+const MAX_INSPECTIONS = 4; // looks per request
+let inspections = 0;
+export const resetInspections = () => (inspections = 0);
+
 export const run = {
   screenshot: () => mt("screenshot"),
   list_windows: () => mt("windows"),
@@ -31,6 +35,12 @@ export const run = {
       ? blender("clear")
       : "The user said no.",
   blender_render: () => blender("render"),
+  blender_inspect: async () => {
+    if (inspections >= MAX_INSPECTIONS)
+      return "Inspection limit reached. Stop editing and tell the user what still looks wrong.";
+    inspections++;
+    return blender("inspect");
+  },
   blender_visual_mode: (a) => blender("mode", a),
   create_folder: ({ path }) => local({ action: "create_folder", path }),
   write_file: ({ path, content }) => local({ action: "write_file", path, content }),

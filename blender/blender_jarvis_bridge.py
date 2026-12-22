@@ -6,7 +6,8 @@ bl_info = {"name": "Jarvis Bridge", "author": "Mark", "version": (2, 0), "blende
            "category": "Interface", "description": "Lets the Jarvis web app control Blender, visibly"}
 
 import bpy, bmesh, blf, gpu, json, math, mathutils, os, queue, threading
-import contextlib, hmac, io, traceback
+import base64, contextlib, hmac, io, tempfile, traceback
+import numpy as np
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -357,6 +358,86 @@ def cmd_render(a):
     return f"Rendered to {path}"
 
 
+def cmd_inspect(a):
+    """Render three views into one picture for the AI to check, then restore the scene."""
+    scene = bpy.context.scene
+    objs = [o for o in scene.objects if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and not o.hide_render]
+    if not objs:
+        raise ValueError("There is nothing to inspect.")
+    yield 0.05
+    bpy.context.view_layer.update()
+    pts = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
+    low = Vector([min(p[i] for p in pts) for i in range(3)])
+    high = Vector([max(p[i] for p in pts) for i in range(3)])
+    mid, radius = (low + high) / 2, max((high - low).length / 2, 0.01)
+    r = scene.render
+    keep = [(r, k, getattr(r, k)) for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage", "filepath")]
+    keep += [(r.image_settings, "file_format", r.image_settings.file_format), (scene, "camera", scene.camera),
+             (scene, "world", scene.world)]
+    temp, images = [], []
+    def add(data):
+        o = bpy.data.objects.new("JarvisInspect", data)
+        scene.collection.objects.link(o)
+        temp.append(o)
+        return o
+    try:
+        world = bpy.data.worlds.new("JarvisInspect")
+        world.use_nodes = True
+        world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.35, 0.37, 0.4, 1)
+        scene.world = world
+        for rot, power in (((45, 0, 35), 3.0), ((60, 0, -70), 1.2)):
+            light = bpy.data.lights.new("JarvisInspect", "SUN")
+            light.energy = power
+            add(light).rotation_euler = [math.radians(v) for v in rot]
+        cam = add(bpy.data.cameras.new("JarvisInspect"))
+        cam.data.lens, cam.data.clip_start, cam.data.clip_end = 50, radius / 100, radius * 20
+        scene.camera = cam
+        if bpy.app.background:  # no GPU window: Cycles on the CPU
+            r.engine = "CYCLES"
+            scene.cycles.samples = 16
+        else:
+            for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+                try:
+                    r.engine = engine
+                    break
+                except TypeError:
+                    pass
+        r.resolution_x, r.resolution_y, r.resolution_percentage = 512, 384, 100
+        r.image_settings.file_format = "PNG"
+        with tempfile.TemporaryDirectory() as folder:
+            for i, view in enumerate(((1, -1, 0.6), (0, -1, 0.05), (1, 0, 0.05))):
+                direction = Vector(view).normalized()
+                cam.location = mid + direction * radius * 3.9
+                cam.rotation_euler = direction.to_track_quat("Z", "Y").to_euler()
+                r.filepath = os.path.join(folder, f"{i}.png")
+                bpy.ops.render.render(write_still=True)
+                img = bpy.data.images.load(r.filepath)
+                px = np.empty(512 * 384 * 4, dtype=np.float32)
+                img.pixels.foreach_get(px)
+                images.append(px.reshape(384, 512, 4))
+                bpy.data.images.remove(img)
+                yield DT
+            sheet = bpy.data.images.new("JarvisSheet", 1536, 384, alpha=True)
+            sheet.pixels.foreach_set(np.concatenate(images, axis=1).ravel())
+            sheet.filepath_raw, sheet.file_format = os.path.join(folder, "sheet.png"), "PNG"
+            sheet.save()
+            bpy.data.images.remove(sheet)
+            with open(os.path.join(folder, "sheet.png"), "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+    finally:
+        for target, key, value in keep:
+            setattr(target, key, value)
+        for o in temp:
+            block = o.data
+            bpy.data.objects.remove(o)
+            (bpy.data.cameras if isinstance(block, bpy.types.Camera) else bpy.data.lights).remove(block)
+        if "world" in locals():
+            bpy.data.worlds.remove(world)
+    size = [round(v, 2) for v in high - low]
+    return {"text": f"Image, left to right: three-quarter, front, side. {len(objs)} objects, size {size} m.",
+            "image": {"mime": "image/png", "data": data}}
+
+
 def cmd_mode(a):
     state["visible"] = bool(a.get("visible", True))
     return "Visible mode on: you can watch Jarvis work." if state["visible"] else "Visible mode off: changes happen instantly."
@@ -617,7 +698,8 @@ def cmd_design(a):
 
 
 HANDLERS = {"design": cmd_design, "add": cmd_add, "modify": cmd_modify, "delete": cmd_delete, "list": cmd_list,
-            "clear": cmd_clear, "render": cmd_render, "mode": cmd_mode, "mesh": cmd_mesh, "code": cmd_code}
+            "clear": cmd_clear, "render": cmd_render, "mode": cmd_mode, "mesh": cmd_mesh, "code": cmd_code,
+            "inspect": cmd_inspect}
 
 current = None
 

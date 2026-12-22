@@ -216,6 +216,12 @@ export const tools = [
     input_schema: { type: "object", properties: {} },
   },
   {
+    name: "blender_inspect",
+    description:
+      "See the model: returns one picture with three-quarter, front and side views. Call after building or changing an object, compare it with the request, then fix what is wrong.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
     name: "blender_visual_mode",
     description:
       "Turn visible mode on (a cursor shows what Jarvis is doing and changes are animated) or off (instant changes).",

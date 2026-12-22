@@ -1,6 +1,6 @@
 import { add, setState } from "./dom.js";
 import { tools } from "./tools.js";
-import { run } from "./runners.js";
+import { run, resetInspections } from "./runners.js";
 import { say } from "./voice.js";
 
 /* ---------- Brain: talk to the server, run tools, repeat ---------- */
@@ -8,6 +8,7 @@ export let history = [],
   stopFlag = false;
 export async function ask(text) {
   stopFlag = false;
+  resetInspections();
   const safe = history.length;
   history.push({ role: "user", content: text });
   add("you", text);

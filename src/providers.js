@@ -325,12 +325,30 @@ async function chatOllama(id, model, system, messages, tools) {
   return content;
 }
 
+const withoutImages = (messages) =>
+  messages.map((m) =>
+    !Array.isArray(m.content)
+      ? m
+      : {
+          ...m,
+          content: m.content.map(({ image, ...b }) =>
+            image ? { ...b, content: `${b.content} (This model cannot see images, so nothing was visually checked.)` } : b,
+          ),
+        },
+  );
+
 export async function chat(system, messages, tools) {
   const { provider, model } = current();
   if (!model) throw new Error("Choose a model first.");
   const { kind } = PROVIDERS[provider];
   if (kind !== "ollama") checkReady(provider);
   const adapter = { openai: chatOpenAI, anthropic: chatAnthropic, gemini: chatGemini, ollama: chatOllama }[kind];
-  const content = await adapter(provider, model, system, messages, tools);
+  let content;
+  try {
+    content = await adapter(provider, model, system, messages, tools);
+  } catch (e) {
+    if (!/image|vision|multimodal/i.test(e.message)) throw e;
+    content = await adapter(provider, model, system, withoutImages(messages), tools); // text-only model
+  }
   return content.length ? content : [{ type: "text", text: "Sorry, I have nothing to say to that." }];
 }
