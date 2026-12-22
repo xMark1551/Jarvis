@@ -114,6 +114,32 @@ export const tools = [
               metallic: { type: "number" },
               roughness: { type: "number" },
               bevel: { type: "number", description: "edge rounding in meters" },
+              material: {
+                type: "string",
+                enum: ["wood", "leather", "rubber", "fabric", "concrete", "metal", "car_paint", "plastic", "glass"],
+                description: "realistic surface; sets metallic and roughness itself, color tints it",
+              },
+              cuts: {
+                type: "array",
+                description: "holes and openings (windows, wheel arches, bores) subtracted from this part",
+                items: {
+                  type: "object",
+                  properties: {
+                    shape: { type: "string", enum: ["box", "cylinder"] },
+                    size: { type: "array", items: { type: "number" } },
+                    position: { type: "array", items: { type: "number" }, description: "relative to the part" },
+                    rotation: { type: "array", items: { type: "number" } },
+                  },
+                  required: ["shape", "size", "position"],
+                },
+              },
+              array: {
+                type: "object",
+                description: "repeat the part (fins, slats, stairs, bolts in a row)",
+                properties: { count: { type: "integer" }, offset: { type: "array", items: { type: "number" } } },
+              },
+              solidify: { type: "number", description: "wall thickness in meters for open surfaces" },
+              subdivide: { type: "integer", description: "0 to 3, smooths and rounds the shape" },
               mirror_x: { type: "boolean" },
               mirror_y: { type: "boolean" },
             },
@@ -220,6 +246,15 @@ export const tools = [
     description:
       "See the model: returns one picture with three-quarter, front and side views. Call after building or changing an object, compare it with the request, then fix what is wrong.",
     input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "blender_finish",
+    description:
+      "Once the model is right: add floor, lights, camera and background, and save .blend and .glb copies to jarvis_projects.",
+    input_schema: {
+      type: "object",
+      properties: { name: { type: "string" }, style: { type: "string", enum: ["studio", "outdoor", "dramatic"] } },
+    },
   },
   {
     name: "blender_visual_mode",

@@ -41,6 +41,7 @@ export const run = {
     inspections++;
     return blender("inspect");
   },
+  blender_finish: (a) => blender("finish", a),
   blender_visual_mode: (a) => blender("mode", a),
   create_folder: ({ path }) => local({ action: "create_folder", path }),
   write_file: ({ path, content }) => local({ action: "write_file", path, content }),

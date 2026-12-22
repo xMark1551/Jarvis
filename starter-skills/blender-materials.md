@@ -69,3 +69,5 @@ obj.data.materials.clear()
 obj.data.materials.append(mat)
 print("Glow applied to", obj.name)
 ```
+
+In blender_design, set "material" on each part (wood, leather, rubber, fabric, concrete, metal, car_paint, plastic, glass) instead of running code.

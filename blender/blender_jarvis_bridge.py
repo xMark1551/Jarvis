@@ -6,7 +6,7 @@ bl_info = {"name": "Jarvis Bridge", "author": "Mark", "version": (2, 0), "blende
            "category": "Interface", "description": "Lets the Jarvis web app control Blender, visibly"}
 
 import bpy, bmesh, blf, gpu, json, math, mathutils, os, queue, threading
-import base64, contextlib, hmac, io, tempfile, traceback
+import base64, contextlib, hmac, io, tempfile, time, traceback
 import numpy as np
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
@@ -361,7 +361,7 @@ def cmd_render(a):
 def cmd_inspect(a):
     """Render three views into one picture for the AI to check, then restore the scene."""
     scene = bpy.context.scene
-    objs = [o for o in scene.objects if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and not o.hide_render]
+    objs = [o for o in scene.objects if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and not o.hide_render and not o.get("jarvis_stage")]
     if not objs:
         raise ValueError("There is nothing to inspect.")
     yield 0.05
@@ -436,6 +436,61 @@ def cmd_inspect(a):
     size = [round(v, 2) for v in high - low]
     return {"text": f"Image, left to right: three-quarter, front, side. {len(objs)} objects, size {size} m.",
             "image": {"mime": "image/png", "data": data}}
+
+
+def cmd_finish(a):
+    """Floor, lights, camera and render settings, then save a .blend and a .glb."""
+    style = a.get("style") if a.get("style") in ("studio", "outdoor", "dramatic") else "studio"
+    scene = bpy.context.scene
+    object_mode()
+    for o in [o for o in bpy.data.objects if o.get("jarvis_stage")]:
+        bpy.data.objects.remove(o)
+    objs = [o for o in scene.objects if o.type in {"MESH", "CURVE"}]
+    if not objs:
+        raise ValueError("There is nothing to stage.")
+    yield 0.05
+    bpy.context.view_layer.update()
+    pts = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
+    low = Vector([min(p[i] for p in pts) for i in range(3)])
+    high = Vector([max(p[i] for p in pts) for i in range(3)])
+    mid, radius = (low + high) / 2, max((high - low).length / 2, 0.01)
+
+    def add(name, data, location=(0, 0, 0)):
+        o = bpy.data.objects.new(name, data)
+        o["jarvis_stage"] = True
+        o.location = location
+        scene.collection.objects.link(o)
+        return o
+
+    sky, sun, floor_rgb = {"studio": ((.5, .5, .52), 2.5, (.5, .5, .5)), "outdoor": ((.35, .55, .9), 4, (.18, .2, .12)),
+                           "dramatic": ((.01, .01, .015), 5, (.03, .03, .03))}[style]
+    world = scene.world = bpy.data.worlds.new("JarvisWorld")
+    world.use_nodes = True
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (*sky, 1)
+    for rot, power in (((48, 0, 35), sun), ((65, 0, -65), sun * .3), ((55, 0, 160), sun * .5)):
+        light = bpy.data.lights.new("JarvisLight", "SUN")
+        light.energy = power
+        add("JarvisLight", light).rotation_euler = [math.radians(v) for v in rot]
+    mesh = bpy.data.meshes.new("JarvisFloor")
+    e, z = radius * 30, low.z - .002
+    mesh.from_pydata([(-e, -e, z), (e, -e, z), (e, e, z), (-e, e, z)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(make_material("JarvisFloor", {"rgb": floor_rgb, "metallic": 0, "roughness": .7, "material": None}))
+    add("JarvisFloor", mesh)
+    direction = Vector((1, -1, .55)).normalized()
+    cam = add("JarvisCamera", bpy.data.cameras.new("JarvisCamera"), mid + direction * radius * 3.7)
+    cam.data.lens, cam.data.clip_end = 50, radius * 100
+    cam.rotation_euler = direction.to_track_quat("Z", "Y").to_euler()
+    scene.camera = cam
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 64
+    scene.render.resolution_x, scene.render.resolution_y = 1600, 1200
+    stem = "".join(c for c in str(a.get("name") or "model") if c.isalnum() or c in "-_")[:40] or "model"
+    folder = os.path.join(os.path.expanduser("~"), "jarvis_projects")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
+    bpy.ops.wm.save_as_mainfile(filepath=path + ".blend", copy=True)
+    bpy.ops.export_scene.gltf(filepath=path + ".glb")
+    return f"Staged with {style} lighting. Saved {path}.blend and .glb"
 
 
 def cmd_mode(a):
@@ -536,9 +591,97 @@ def check_plan(a):
             "rgb": rgb_of(p.get("color")),
             "metallic": max(0.0, min(float(p.get("metallic") or 0), 1.0)),
             "roughness": max(0.0, min(float(0.5 if p.get("roughness") is None else p["roughness"]), 1.0)),
-            "mirror": (bool(p.get("mirror_x")), bool(p.get("mirror_y"))), **extra,
+            "mirror": (bool(p.get("mirror_x")), bool(p.get("mirror_y"))), **extra, **extras(p, label),
         })
     return name, plan
+
+
+# name: metallic, roughness, noise scale, noise stretch, shade variation, bump, extra inputs
+MATERIALS = {
+    "wood": (0, .45, 6, (1, 12, 12), .45, .15, {}),
+    "leather": (0, .5, 90, (1, 1, 1), .15, .35, {}),
+    "rubber": (0, .85, 60, (1, 1, 1), .05, .15, {}),
+    "fabric": (0, .95, 180, (1, 1, 1), .2, .4, {}),
+    "concrete": (0, .9, 12, (1, 1, 1), .25, .3, {}),
+    "metal": (1, .28, 3, (1, 1, 40), .08, .02, {}),
+    "car_paint": (.6, .25, 1, (1, 1, 1), 0, 0, {"Coat Weight": 1, "Coat Roughness": .03}),
+    "plastic": (0, .35, 1, (1, 1, 1), 0, 0, {}),
+    "glass": (0, .03, 1, (1, 1, 1), 0, 0, {"Transmission Weight": 1, "IOR": 1.45}),
+}
+
+
+def make_material(name, p):
+    mat = bpy.data.materials.new(name)
+    mat.diffuse_color = (*p["rgb"], 1)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+    preset = MATERIALS.get(p["material"])
+    values = {"Base Color": (*p["rgb"], 1), "Metallic": p["metallic"], "Roughness": p["roughness"]}
+    values.update(preset[6] if preset else {})
+    for key, value in values.items():
+        if key in bsdf.inputs:  # some names differ before Blender 4.0
+            bsdf.inputs[key].default_value = value
+    if not preset or not (preset[4] or preset[5]):
+        return mat
+    scale, stretch, shade, bump = preset[2:6]
+    new, link = tree.nodes.new, tree.links.new
+    coord, mapping, noise = new("ShaderNodeTexCoord"), new("ShaderNodeMapping"), new("ShaderNodeTexNoise")
+    mapping.inputs["Scale"].default_value = stretch
+    noise.inputs["Scale"].default_value, noise.inputs["Detail"].default_value = scale, 6
+    link(coord.outputs["Object"], mapping.inputs["Vector"])
+    link(mapping.outputs["Vector"], noise.inputs["Vector"])
+    ramp = new("ShaderNodeValToRGB")
+    for stop, pos, k in zip(ramp.color_ramp.elements, (.35, .65), (1 - shade, 1 + shade)):
+        stop.position, stop.color = pos, (*(min(c * k, 1) for c in p["rgb"]), 1)
+    link(noise.outputs["Fac"], ramp.inputs["Fac"])
+    link(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    node = new("ShaderNodeBump")
+    node.inputs["Strength"].default_value, node.inputs["Distance"].default_value = bump, .01
+    link(noise.outputs["Fac"], node.inputs["Height"])
+    link(node.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+def extras(p, label):
+    """Checked material, holes, repeats, wall thickness and smoothing for one part."""
+    kind = p.get("material")
+    if kind and kind not in MATERIALS:
+        raise ValueError(f"{label} material must be one of {', '.join(MATERIALS)}.")
+    cuts = []
+    for c in (p.get("cuts") or [])[:20]:
+        if c.get("shape") not in ("box", "cylinder"):
+            raise ValueError(f"{label} cuts must be box or cylinder.")
+        cuts.append({"name": "cut", "shape": c["shape"], "size": vec3(c.get("size"), f"{label} cut size", True),
+                     "position": vec3(c.get("position"), f"{label} cut position"),
+                     "rotation": vec3(c.get("rotation") or [0, 0, 0], f"{label} cut rotation"), "taper": 1})
+    array = p.get("array")
+    if array:
+        array = (max(1, min(int(array.get("count", 1)), 100)), vec3(array.get("offset"), f"{label} array offset"))
+    return {"material": kind, "cuts": cuts, "array": array,
+            "solidify": max(0.0, min(float(p.get("solidify") or 0), 1.0)),
+            "subdivide": max(0, min(int(p.get("subdivide") or 0), 3))}
+
+
+def cut_holes(mesh, p):
+    """Subtract each cutter from the mesh. Cut positions are relative to the part."""
+    base = bpy.data.objects.new("JarvisBase", mesh)
+    bpy.context.collection.objects.link(base)
+    cutters = []
+    for c in p["cuts"]:
+        o = bpy.data.objects.new("JarvisCut", part_mesh(c))
+        o.location, o.rotation_euler = c["position"], [math.radians(v) for v in c["rotation"]]
+        bpy.context.collection.objects.link(o)
+        mod = base.modifiers.new("Cut", "BOOLEAN")
+        mod.object, mod.operation, mod.solver = o, "DIFFERENCE", "EXACT"
+        cutters.append(o)
+    bpy.context.view_layer.update()
+    result = bpy.data.meshes.new_from_object(base.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    for o in cutters + [base]:
+        data = o.data
+        bpy.data.objects.remove(o)
+        bpy.data.meshes.remove(data)
+    return result
 
 
 def tube_mesh(name, p):
@@ -645,13 +788,7 @@ def cmd_design(a):
     bpy.context.collection.objects.link(root)
     objs = []
     for p in plan:
-        mat = bpy.data.materials.new(f"{name}_{p['name']}")
-        mat.diffuse_color = (*p["rgb"], 1)
-        mat.use_nodes = True
-        bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-        bsdf.inputs["Base Color"].default_value = (*p["rgb"], 1)
-        bsdf.inputs["Metallic"].default_value = p["metallic"]
-        bsdf.inputs["Roughness"].default_value = p["roughness"]
+        mat = make_material(f"{name}_{p['name']}", p)
         mx, my = p["mirror"]
         spots = [(sx, sy) for sx in ((1, -1) if mx else (1,)) for sy in ((1, -1) if my else (1,))]
         for sx, sy in spots:
@@ -660,6 +797,8 @@ def cmd_design(a):
             loc = (x * sx, y * sy, z)
             yield from glide(loc, f"Building {p['name']}", 12)
             mesh = part_mesh(p)
+            if p["cuts"]:
+                mesh = cut_holes(mesh, p)
             if sx < 0 or sy < 0:  # mirror the shape itself, not only its position
                 mesh.transform(mathutils.Matrix.Diagonal((sx, sy, 1, 1)))
                 if sx * sy < 0:
@@ -679,6 +818,16 @@ def cmd_design(a):
                 sub.levels = sub.render_levels = 2
                 for f in mesh.polygons:
                     f.use_smooth = True
+            if p["solidify"]:
+                obj.modifiers.new("Solidify", "SOLIDIFY").thickness = p["solidify"]
+            if p["subdivide"]:
+                sub = obj.modifiers.new("Subdivide", "SUBSURF")
+                sub.levels = sub.render_levels = p["subdivide"]
+            if p["array"]:
+                mod = obj.modifiers.new("Array", "ARRAY")
+                mod.count, mod.use_relative_offset, mod.use_constant_offset = p["array"][0], False, True
+                ox, oy, oz = p["array"][1]
+                mod.constant_offset_displace = (ox * sx, oy * sy, oz)
             bpy.context.collection.objects.link(obj)
             objs.append(obj)
             redraw()
@@ -699,7 +848,7 @@ def cmd_design(a):
 
 HANDLERS = {"design": cmd_design, "add": cmd_add, "modify": cmd_modify, "delete": cmd_delete, "list": cmd_list,
             "clear": cmd_clear, "render": cmd_render, "mode": cmd_mode, "mesh": cmd_mesh, "code": cmd_code,
-            "inspect": cmd_inspect}
+            "inspect": cmd_inspect, "finish": cmd_finish}
 
 current = None
 
