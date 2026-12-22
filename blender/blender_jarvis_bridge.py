@@ -5,7 +5,7 @@ In visible mode a cursor glides to what Jarvis is working on, with a label, and 
 bl_info = {"name": "Jarvis Bridge", "author": "Mark", "version": (2, 0), "blender": (3, 0, 0),
            "category": "Interface", "description": "Lets the Jarvis web app control Blender, visibly"}
 
-import bpy, blf, gpu, json, os, queue, threading
+import bpy, bmesh, blf, gpu, json, math, mathutils, os, queue, threading
 import contextlib, hmac, io, traceback
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
@@ -379,7 +379,244 @@ def cmd_code(a):
     yield
 
 
-HANDLERS = {"add": cmd_add, "modify": cmd_modify, "delete": cmd_delete, "list": cmd_list,
+# ---------------- design: a whole object from a checked parts plan ----------------
+SHAPES = ("box", "cylinder", "cone", "sphere", "torus", "lathe", "tube", "extrude")
+
+
+def vec3(v, what, positive=False):
+    if not isinstance(v, (list, tuple)) or len(v) != 3:
+        raise ValueError(f"{what} needs three numbers.")
+    out = [float(n) for n in v]
+    if not all(-1000 <= n <= 1000 for n in out) or (positive and not all(n >= 0.001 for n in out)):
+        raise ValueError(f"{what} is out of range.")
+    return out
+
+
+def rgb_of(color):
+    text = str(color or "gray").lower()
+    if text in COLORS:
+        return COLORS[text]
+    if len(text) == 7 and text[0] == "#":
+        srgb = [int(text[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in srgb)
+    raise ValueError(f'Unknown color "{color}". Use a name or #rrggbb.')
+
+
+def points(v, width, least, what):
+    if not isinstance(v, list) or not least <= len(v) <= 100 or any(not isinstance(p, list) or len(p) != width for p in v):
+        raise ValueError(f"{what} needs {least} to 100 points of {width} numbers.")
+    out = [[float(n) for n in p] for p in v]
+    if not all(-1000 <= n <= 1000 for p in out for n in p):
+        raise ValueError(f"{what} is out of range.")
+    return out
+
+
+def check_plan(a):
+    name = str(a.get("name") or "").strip()[:40]
+    parts = a.get("parts")
+    if not name or not isinstance(parts, list) or not 1 <= len(parts) <= 100:
+        raise ValueError("Give a name and 1 to 100 parts.")
+    plan = []
+    for i, p in enumerate(parts):
+        shape = p.get("shape")
+        if shape not in SHAPES:
+            raise ValueError(f"Part {i + 1}: shape must be one of {', '.join(SHAPES)}.")
+        label, extra = f"Part {i + 1}", {}
+        if shape == "lathe":
+            extra["profile"] = points(p.get("profile"), 2, 2, f"{label} profile")
+            r = max(q[0] for q in extra["profile"])
+            zs = [q[1] for q in extra["profile"]]
+            if min(q[0] for q in extra["profile"]) < 0 or r <= 0:
+                raise ValueError(f"{label} profile radius must be 0 or more.")
+            size = [2 * r, 2 * r, max(max(zs) - min(zs), 0.001)]
+        elif shape == "tube":
+            extra["path"] = points(p.get("path"), 3, 2, f"{label} path")
+            radius = float(p.get("radius") or 0)
+            if not 0.001 <= radius <= 100:
+                raise ValueError(f"{label} needs a radius.")
+            extra["radius"], size = radius, [2 * radius] * 3
+        elif shape == "extrude":
+            extra["outline"] = points(p.get("outline"), 2, 3, f"{label} outline")
+            thick = float(p.get("thickness") or 0)
+            if not 0.001 <= thick <= 100:
+                raise ValueError(f"{label} needs a thickness.")
+            span = [max(q[k] for q in extra["outline"]) - min(q[k] for q in extra["outline"]) for k in (0, 1)]
+            extra["thickness"], size = thick, [max(span[0], 0.001), max(span[1], 0.001), thick]
+        else:
+            size = vec3(p.get("size"), f"{label} size", True)
+        extra["taper"] = max(0.05, min(float(1 if p.get("taper") is None else p["taper"]), 5.0))
+        extra["soft"] = bool(p.get("soft"))
+        bevel = p.get("bevel")
+        bevel = min(size) * 0.08 if bevel is None else max(0.0, min(float(bevel), min(size) * 0.45))
+        plan.append({
+            "name": str(p.get("name") or f"{shape}{i + 1}")[:40], "shape": shape, "size": size, "bevel": bevel,
+            "position": vec3(p.get("position"), f"Part {i + 1} position"),
+            "rotation": vec3(p.get("rotation") or [0, 0, 0], f"Part {i + 1} rotation"),
+            "rgb": rgb_of(p.get("color")),
+            "metallic": max(0.0, min(float(p.get("metallic") or 0), 1.0)),
+            "roughness": max(0.0, min(float(0.5 if p.get("roughness") is None else p["roughness"]), 1.0)),
+            "mirror": (bool(p.get("mirror_x")), bool(p.get("mirror_y"))), **extra,
+        })
+    return name, plan
+
+
+def tube_mesh(name, p):
+    """A round rod that bends smoothly through the path points."""
+    curve = bpy.data.curves.new(name, "CURVE")
+    curve.dimensions, curve.use_fill_caps = "3D", True
+    curve.bevel_depth, curve.bevel_resolution = p["radius"], 6
+    line = curve.splines.new("BEZIER")
+    line.bezier_points.add(len(p["path"]) - 1)
+    for point, co in zip(line.bezier_points, p["path"]):
+        point.co = co
+        point.handle_left_type = point.handle_right_type = "AUTO"
+    temp = bpy.data.objects.new(name, curve)
+    bpy.context.collection.objects.link(temp)
+    mesh = bpy.data.meshes.new_from_object(temp.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    bpy.data.objects.remove(temp)
+    bpy.data.curves.remove(curve)
+    for f in mesh.polygons:
+        f.use_smooth = len(f.vertices) <= 4
+    return mesh
+
+
+def part_mesh(p):
+    name, shape, size = p["name"], p["shape"], p["size"]
+    if shape == "tube":
+        return tube_mesh(name, p)
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    if shape == "box":
+        bmesh.ops.create_cube(bm, size=1)
+    elif shape in ("cylinder", "cone"):
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=0.5,
+                              radius2=0.5 if shape == "cylinder" else 0, depth=1)
+    elif shape == "sphere":
+        bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=0.5)
+    elif shape == "lathe":  # spin a [radius, height] outline around the z axis
+        n = 64
+        rings = [[bm.verts.new((r * math.cos(i * math.tau / n), r * math.sin(i * math.tau / n), z))
+                  for i in range(n)] for r, z in p["profile"]]
+        for low, high in zip(rings, rings[1:]):
+            for i in range(n):
+                bm.faces.new((low[i], low[(i + 1) % n], high[(i + 1) % n], high[i]))
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.00001)
+    elif shape == "extrude":  # a flat [x, y] outline given a thickness
+        half = p["thickness"] / 2
+        face = bm.faces.new([bm.verts.new((x, y, -half)) for x, y in p["outline"]])
+        top = bmesh.ops.extrude_face_region(bm, geom=[face])["geom"]
+        bmesh.ops.translate(bm, vec=(0, 0, 2 * half), verts=[v for v in top if isinstance(v, bmesh.types.BMVert)])
+    else:  # torus: a ring lying flat
+        n, m, tube = 48, 16, 0.12
+        rings = [[bm.verts.new(((0.5 - tube + tube * math.cos(v)) * math.cos(u),
+                                (0.5 - tube + tube * math.cos(v)) * math.sin(u), 0.5 * math.sin(v)))
+                  for v in (j * math.tau / m for j in range(m))] for u in (i * math.tau / n for i in range(n))]
+        for i in range(n):
+            for j in range(m):
+                bm.faces.new((rings[i][j], rings[(i + 1) % n][j], rings[(i + 1) % n][(j + 1) % m], rings[i][(j + 1) % m]))
+    if shape not in ("lathe", "extrude"):  # those are already in meters
+        bmesh.ops.scale(bm, vec=size, verts=bm.verts)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    if p["taper"] != 1 and shape in ("box", "cylinder", "extrude"):
+        zs = [v.co.z for v in bm.verts]
+        bottom, height = min(zs), max(zs) - min(zs)
+        for v in bm.verts:
+            k = 1 + (p["taper"] - 1) * (v.co.z - bottom) / height
+            v.co.x, v.co.y = v.co.x * k, v.co.y * k
+    if shape in ("cylinder", "cone", "sphere", "torus", "lathe"):
+        for f in bm.faces:
+            f.smooth = len(f.verts) <= 4  # keep flat caps flat
+        for e in bm.edges:
+            if len(e.link_faces) == 2 and e.calc_face_angle(0) > 0.7:
+                e.smooth = False
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def floating_parts(objs):
+    """Names of parts not connected, directly or through other parts, to the lowest one (bounding boxes)."""
+    boxes = []
+    for o in objs:
+        pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        boxes.append(([min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]))
+    low = min(b[0][2] for b in boxes)
+    held = {i for i, b in enumerate(boxes) if b[0][2] <= low + 0.005}
+    todo = list(held)
+    while todo:
+        a = boxes[todo.pop()]
+        for j, b in enumerate(boxes):
+            if j not in held and all(a[0][k] <= b[1][k] + 0.005 and b[0][k] <= a[1][k] + 0.005 for k in range(3)):
+                held.add(j)
+                todo.append(j)
+    return [o.name for i, o in enumerate(objs) if i not in held], boxes
+
+
+def cmd_design(a):
+    name, plan = check_plan(a)  # everything is checked before the scene changes
+    object_mode()
+    old = next((o for o in bpy.data.objects if o.type == "EMPTY" and o.get("jarvis_design") == name), None)
+    if old:  # same name: replace the earlier version
+        for o in list(old.children) + [old]:
+            bpy.data.objects.remove(o, do_unlink=True)
+    root = bpy.data.objects.new(name, None)
+    root["jarvis_design"] = name
+    bpy.context.collection.objects.link(root)
+    objs = []
+    for p in plan:
+        mat = bpy.data.materials.new(f"{name}_{p['name']}")
+        mat.diffuse_color = (*p["rgb"], 1)
+        mat.use_nodes = True
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf.inputs["Base Color"].default_value = (*p["rgb"], 1)
+        bsdf.inputs["Metallic"].default_value = p["metallic"]
+        bsdf.inputs["Roughness"].default_value = p["roughness"]
+        mx, my = p["mirror"]
+        spots = [(sx, sy) for sx in ((1, -1) if mx else (1,)) for sy in ((1, -1) if my else (1,))]
+        for sx, sy in spots:
+            x, y, z = p["position"]
+            rx, ry, rz = (math.radians(v) for v in p["rotation"])
+            loc = (x * sx, y * sy, z)
+            yield from glide(loc, f"Building {p['name']}", 12)
+            mesh = part_mesh(p)
+            if sx < 0 or sy < 0:  # mirror the shape itself, not only its position
+                mesh.transform(mathutils.Matrix.Diagonal((sx, sy, 1, 1)))
+                if sx * sy < 0:
+                    mesh.flip_normals()
+            mesh.materials.append(mat)
+            obj = bpy.data.objects.new(p["name"], mesh)
+            obj.location = loc
+            obj.rotation_euler = (rx * sy, ry * sx, rz * sx * sy)
+            obj.parent = root
+            if p["bevel"] > 0 and p["shape"] in ("box", "cylinder", "cone", "extrude"):
+                mod = obj.modifiers.new("Bevel", "BEVEL")
+                mod.width, mod.segments, mod.limit_method = p["bevel"], 3, "ANGLE"
+            if p["soft"] and p["shape"] in ("box", "extrude"):  # puffy, for cushions and padding
+                if "Bevel" in obj.modifiers:
+                    obj.modifiers["Bevel"].width = min(p["size"]) * 0.3
+                sub = obj.modifiers.new("Soft", "SUBSURF")
+                sub.levels = sub.render_levels = 2
+                for f in mesh.polygons:
+                    f.use_smooth = True
+            bpy.context.collection.objects.link(obj)
+            objs.append(obj)
+            redraw()
+            yield DT
+    bpy.context.view_layer.update()
+    loose, boxes = floating_parts(objs)
+    low = [min(b[0][i] for b in boxes) for i in range(3)]
+    high = [max(b[1][i] for b in boxes) for i in range(3)]
+    msg = (f"Built {root.name}: {len(objs)} parts, size {[round(h - l, 2) for l, h in zip(low, high)]}, "
+           f"lowest z {round(low[2], 2)}.")
+    if abs(low[2]) > 0.01:
+        msg += " Problem: it should rest on the floor at z 0."
+    if loose:
+        msg += f" Problem: floating parts: {', '.join(loose[:10])}."
+    yield from finish(f"Built {root.name}")
+    return msg
+
+
+HANDLERS = {"design": cmd_design, "add": cmd_add, "modify": cmd_modify, "delete": cmd_delete, "list": cmd_list,
             "clear": cmd_clear, "render": cmd_render, "mode": cmd_mode, "mesh": cmd_mesh, "code": cmd_code}
 
 current = None

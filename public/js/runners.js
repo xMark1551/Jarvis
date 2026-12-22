@@ -14,11 +14,13 @@ export const run = {
   scroll: (a) => mt("scroll", a),
   type_text: (a) => mt("type", a),
   press_key: (a) => mt("key", { key: a.key }),
+  blender_design: (a) => blender("design", a),
   blender_add: (a) => blender("add", a),
   blender_mesh: (a) => blender("mesh", a),
   blender_run_code: async (a) => {
     const code = String(a.code ?? "");
-    if (!(await approve("Run this code in Blender?", a.purpose, code))) return "The user said no, so nothing was run. Do not try it again unless they ask.";
+    if (!(await approve("Run this code in Blender?", a.purpose, code)))
+      return "The user said no, so nothing was run. Do not try it again unless they ask.";
     return blender("code", { code });
   },
   blender_modify: (a) => blender("modify", a),

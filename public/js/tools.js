@@ -56,12 +56,72 @@ export const tools = [
   },
   {
     name: "open_app",
-    description:
-      "Open an installed app by its name, such as spotify, chrome or blender.",
+    description: "Open an installed app by its name, such as spotify, chrome or blender.",
     input_schema: {
       type: "object",
       properties: { app: { type: "string" } },
       required: ["app"],
+    },
+  },
+  {
+    name: "blender_design",
+    description:
+      "Design and build a whole object (furniture, lamp, vehicle, building) from parts. Always use this for making an object, not blender_add. Units are meters, z is up, the floor is z=0 and the object is centered on x=0, y=0. size is full [width, depth, height] before rotation; position is the center of a primitive, or the origin of profile, path and outline points. Shape real curves and details, not just blocks. Use realistic proportions, usually 6 to 30 parts, and make touching parts overlap slightly. mirror_x/mirror_y add copies on the opposite side (give the positive position). Calling again with the same name replaces the design, so send the complete list of parts.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        parts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              shape: {
+                type: "string",
+                enum: ["box", "cylinder", "cone", "sphere", "torus", "lathe", "tube", "extrude"],
+                description:
+                  "lathe: turned things (cup, vase, bottle, lamp shade, wheel). tube: bent rods (handle, curved leg, pipe). extrude: any flat outline with thickness (curved backrest, blade, wing, sign). Prefer these over stacking boxes.",
+              },
+              profile: {
+                type: "array",
+                items: { type: "array", items: { type: "number" } },
+                description:
+                  "lathe only: [radius, height] points from position. For a hollow cup go out along the bottom, up the outside, then down the inside back to radius 0.",
+              },
+              path: {
+                type: "array",
+                items: { type: "array", items: { type: "number" } },
+                description: "tube only: [x,y,z] points from position; it curves through them",
+              },
+              radius: { type: "number", description: "tube only: thickness radius" },
+              outline: {
+                type: "array",
+                items: { type: "array", items: { type: "number" } },
+                description: "extrude only: [x,y] corner points in order, not crossing. Rotate x by 90 to stand it up.",
+              },
+              thickness: { type: "number", description: "extrude only" },
+              taper: { type: "number", description: "box, cylinder, extrude: top width divided by bottom width" },
+              soft: { type: "boolean", description: "box or extrude: puffy cushion look" },
+              size: {
+                type: "array",
+                items: { type: "number" },
+                description: "needed for box, cylinder, cone, sphere, torus",
+              },
+              position: { type: "array", items: { type: "number" } },
+              rotation: { type: "array", items: { type: "number" }, description: "degrees [x, y, z]" },
+              color: { type: "string", description: "#rrggbb or a basic color name" },
+              metallic: { type: "number" },
+              roughness: { type: "number" },
+              bevel: { type: "number", description: "edge rounding in meters" },
+              mirror_x: { type: "boolean" },
+              mirror_y: { type: "boolean" },
+            },
+            required: ["name", "shape", "position"],
+          },
+        },
+      },
+      required: ["name", "parts"],
     },
   },
   {
@@ -163,8 +223,7 @@ export const tools = [
   },
   {
     name: "screenshot",
-    description:
-      "Take a screenshot of the main screen so you can see it. Needs mouse control turned on by the user.",
+    description: "Take a screenshot of the main screen so you can see it. Needs mouse control turned on by the user.",
     input_schema: { type: "object", properties: {} },
   },
   {
@@ -179,7 +238,8 @@ export const tools = [
   },
   {
     name: "list_buttons",
-    description: "List the buttons, menus, tabs, links and text fields of a window by name. Leave window empty for the front window.",
+    description:
+      "List the buttons, menus, tabs, links and text fields of a window by name. Leave window empty for the front window.",
     input_schema: { type: "object", properties: { window: { type: "string" } } },
   },
   {
