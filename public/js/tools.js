@@ -66,7 +66,7 @@ export const tools = [
   {
     name: "blender_design",
     description:
-      "Design and build a whole object (furniture, lamp, vehicle, building) from parts. Always use this for making an object, not blender_add. Units are meters, z is up, the floor is z=0 and the object is centered on x=0, y=0. size is full [width, depth, height] before rotation; position is the center of a primitive, or the origin of profile, path and outline points. Shape real curves and details, not just blocks. Use realistic proportions, usually 6 to 30 parts, and make touching parts overlap slightly. mirror_x/mirror_y add copies on the opposite side (give the positive position). Calling again with the same name replaces the design, so send the complete list of parts.",
+      "MANDATORY TOOL FOR ALL COMPOSITE 3D MODELING TASKS. Use this tool to create complete objects such as chairs, tables, vehicles, buildings, furniture, appliances and other objects containing multiple components. NEVER use blender_add or blender_mesh to construct individual components of a composite object. First plan ALL components, dimensions, positions, rotations and materials. Then call blender_design ONCE with the complete parts array. A chair must include its seat, backrest, armrests, support, base and wheels where appropriate. Use realistic dimensions in meters, z is up, and the floor is z=0. Use 6 to 30 parts when appropriate. Every part must have its own correct size and position. Do not create a default 2-meter cube as a substitute for a component. After building, inspect the result and correct missing components.",
     input_schema: {
       type: "object",
       properties: {
@@ -153,7 +153,7 @@ export const tools = [
   {
     name: "blender_add",
     description:
-      "Add a 3D shape to the Blender scene. Blender units: x is right, y is forward, z is up. Default size 2.",
+      "ONLY for creating ONE simple standalone primitive when the user explicitly requests a basic shape, such as a cube, sphere or cylinder. NEVER use this tool for individual components of furniture, vehicles, buildings or other composite objects. For those tasks, always use blender_design.",
     input_schema: {
       type: "object",
       properties: {
